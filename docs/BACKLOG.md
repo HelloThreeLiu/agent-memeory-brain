@@ -90,7 +90,7 @@
 | C-4 | test(hook) | L | 契约 / 记账 / 去重 / fail-open / 预算 / 可见性用例 | 36 条新用例，关键断言做变异测试（改坏必红） | done |
 | C-5 | chore | M | `scripts/coverage.py`：transcript 数分母的覆盖率统计 | 能给出分会话明细；"只有注入没有 transcript" 单独标出 | done |
 | C-6 | chore(host) | L | 宿主配置：两个 wrapper 脚本 + `settings.json` 换掉探针 | hook 由 Git Bash 绝对路径调起，库/解释器走绝对路径 | done（待重启生效） |
-| C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **todo（D-1 已修，等重启攒真实数据）** |
+| C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **doing（2026-12-03 起可攒；prompt 通道已生效，`SessionStart` 仍无效）** |
 | D-1 | fix(hook) | M | `SessionStart` 真机拿不到 `cwd` → 开场块恒空；覆盖率分子把空注入算成满分 | 项目身份三级兜底（payload → env → 进程 cwd，后两级过 transcript 校验）；覆盖率分子要求 `chars>0` 且与分母同窗口；两类新用例做变异测试必红 | done |
 | D-2 | fix(hook) | M | `SessionStart` 走纯文本 stdout，宿主不认 → 59 个 transcript 零命中 | 改走 `hookSpecificOutput` 契约（`continue` + `hookEventName` + `additionalContext`），与 `UserPromptSubmit` 同一份实现；用例断言落在 JSON 结构上 | done |
 | D-3 | fix(hook) | M | 开场块落了日志但没进上下文，却仍参与去重 → prompt 通道整会话静默 | 去重两支都排除 `query LIKE 'session-start:%'`；`SESSION_START_PREFIX` 收进 `common` 两处共用；新用例两支各做变异测试必红 | done |
@@ -168,6 +168,11 @@ session-start:resume   project_id=3ca3f6e1fdd8   chars=661   ids=[mem-21,mem-3,m
 开场块这次真的产出了（重启前同一入口是 `NULL / 0`），项目身份也解析对了。但接着查
 `~/.workbuddy/projects/*/*.jsonl` 的 59 个 transcript：**一句 `[记忆|会话开始]` 都没有**。
 也就是说 hook 写了 stdout、记了 661 字符，**宿主没把它放进上下文**。
+
+> **2026-12-03 17:20 更正**：上面这条判据**不成立**。宿主根本不把 hook 注入写进
+> transcript——prompt 通道成功注入的那一轮，`[记忆|本次检索]` 在 transcript 里同样零命中。
+> 这条通道真正有效的依据只有一条：**模型自己上下文里有没有那块文本**。原结论仍然成立
+> （当时上下文里确实没有），但"查 transcript"不能当通用判据，后面几轮我用错了好几次。
 
 ## D-2：`SessionStart` 的输出格式一直是错的（同日发现，已修）
 
@@ -247,6 +252,46 @@ prompt 通道现在能产出块了，但**宿主是否消费它**仍然未知—
 
 - 有 → 宿主认这套契约，A 档成立；`SessionStart` 单独失效，可以考虑弃用该通道
 - 没有 → 整个 hook 注入在这台机器上不可用，A 档假设要重估，别再改格式浪费时间
+
+## D-4：prompt 通道确认生效，`SessionStart` 确认失效（2026-12-03 17:19，收口）
+
+### 最干净的对照（同一轮、同一秒、同一个 session）
+
+| 17:19:37 同一轮 | `injection_log` | 模型上下文 |
+|---|---|---|
+| `session-start:resume` | 661 字符 / `[mem-23, mem-21, mem-3, mem-2, mem-22]` | **没有** |
+| `你再测试一下` | 204 字符 / `[mem-23]` | **有**：`<system-reminder data-role="hook">[记忆|本次检索] …（mem-23）` |
+
+两个 wrapper 此时结构相同（stderr 落盘、只给宿主干净 stdout），差别只有事件名与内容。
+结论：**`UserPromptSubmit` 的 `hookSpecificOutput` 被消费，`SessionStart` 的不被消费**
+（本机 WorkBuddy 5.11.3）。A 档成立，且只靠 prompt 通道就能成立。
+
+### 这次成功前动过四个变量，逐个交代
+
+| 变量 | 是否已证明必要 |
+|---|---|
+| D-3 去重排除开场行 | **是**。修之前同一句话返回 `跳过·已注入` |
+| 补一条能命中的记忆（mem-23） | **是**。上一轮 `你再测试一下` 六个字与库里零重叠，召回本来就零命中 |
+| D-1 项目身份兜底 | **是**。payload 无 `cwd`（dump 实拍），不兜底就只有 global 分区 |
+| stderr 不再交给宿主 | **未证明**。没有做还原对照，属于保守选择——但它同时把 stderr 留成了可查的诊断 |
+
+### 方法上的更正（重要）
+
+**transcript 不是注入是否生效的判据。** 宿主把注入作为 `system-reminder` 塞进上下文，
+不落 `*.jsonl`；prompt 通道成功那轮同样零命中。此前几轮反复"查 transcript 证明没注入"，
+方法本身就是错的——唯一可靠判据是模型上下文里有没有那段文本，而它只有模型自己能看。
+
+这条要写进 C-7 的验收方式：**验收由模型自报，脚本只统计 `chars > 0` 的行数**，两者
+对不上时以模型自报为准。
+
+### 现状与下一步
+
+- C-7 可以开始攒数据了：此前 `chars > 0` 的真实注入是 **0 次**，现在是 1 次（后续继续）
+- `feedback` 仍为 0——注入块自带 id 是它唯一的自然触发点，用起来才有数据
+- `SessionStart` 建议先**保留但不指望**（它仍在落日志、仍占 661 字符/轮的成本，
+  但已不参与去重）。若一周后仍无效，按"失败通道"处理：停用 hook，省掉这次无用调用
+- wrapper 的临时诊断（`~/.nebula/_probe/` dump、stderr 落盘）**暂不还原**：它是当前
+  能工作的状态，改动会重新引入变量。原始版本在 `*.bak-20261203`
 
 ## 审查记录（P1.5c，独立会话执行，2026-11-17）
 

@@ -33,7 +33,7 @@ from nebula.hook.common import HOST_DEFAULT, Outcome, event_notice, resolve_payl
 from nebula.hook.db import open_hook_database
 from nebula.hook.payload import Payload, parse
 from nebula.hook.render import Block, render_session_block
-from nebula.hook.summary import emit_plain, failure, line, note, utf8_streams
+from nebula.hook.summary import emit, failure, line, note, utf8_streams
 from nebula.recall.core import CORE_PINNED, CORE_PROJECT, core_memories
 from nebula.store.write_service import WriteService
 
@@ -155,7 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parse(sys.stdin.read()),
             args.db,
             host=args.host,
-            deliver=emit_plain,
+            deliver=lambda text: emit(EVENT, text),
         )
     except Exception as exc:
         note(failure(exc))

@@ -34,21 +34,23 @@ def failure(exc: BaseException) -> str:
 
 
 def emit(event: str, context: str) -> bool:
-    """把注入块写到 stdout（``hookSpecificOutput`` 契约，评审 m-4）。返回是否写成功。
+    """把注入块写到 stdout（``hookSpecificOutput`` 契约）。返回是否写成功。
 
-    ``hookEventName`` 必带：少了它宿主不认这个字段，表现是"hook 跑了但什么都没注入"。
+    两个字段都是必须的，缺一个宿主就静默不注入：
+
+    - ``hookEventName``：少了它宿主不认这个字段，表现是"hook 跑了但什么都没注入"；
+    - ``continue``：官方示例里带的，缺了行为未定义，跟着示例走。
+
+    **``SessionStart`` 也必须走这里**（D-2，2026-12-03）。原实现给它走纯文本，依据是
+    "宿主文档写的是 stdout 追加到会话上下文"——那条依据是错的，官方 Hooks 文档的
+    「会话启动时注入项目上下文」示例用的就是这份 JSON。后果：59 个 transcript 里
+    一句开场块都没有，而 ``injection_log`` 因为"写 stdout 成功"照样记了 661 字符。
     """
-    payload = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+    payload = {
+        "continue": True,
+        "hookSpecificOutput": {"hookEventName": event, "additionalContext": context},
+    }
     return _write(json.dumps(payload, ensure_ascii=False) + "\n")
-
-
-def emit_plain(context: str) -> bool:
-    """``SessionStart`` 走纯文本：宿主文档写的是"stdout 追加到会话上下文"。
-
-    与 :func:`emit` 的差别是实测出来的取舍——开场块如果被当作 JSON 原样贴进上下文，
-    模型看到的就是一段没人解析的 JSON。2026-11-17 实机确认纯文本通道生效。
-    """
-    return _write(context + "\n")
 
 
 def _write(text: str) -> bool:

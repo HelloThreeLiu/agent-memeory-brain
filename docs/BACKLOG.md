@@ -92,6 +92,7 @@
 | C-6 | chore(host) | L | 宿主配置：两个 wrapper 脚本 + `settings.json` 换掉探针 | hook 由 Git Bash 绝对路径调起，库/解释器走绝对路径 | done（待重启生效） |
 | C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **todo（D-1 已修，等重启攒真实数据）** |
 | D-1 | fix(hook) | M | `SessionStart` 真机拿不到 `cwd` → 开场块恒空；覆盖率分子把空注入算成满分 | 项目身份三级兜底（payload → env → 进程 cwd，后两级过 transcript 校验）；覆盖率分子要求 `chars>0` 且与分母同窗口；两类新用例做变异测试必红 | done |
+| D-2 | fix(hook) | M | `SessionStart` 走纯文本 stdout，宿主不认 → 59 个 transcript 零命中 | 改走 `hookSpecificOutput` 契约（`continue` + `hookEventName` + `additionalContext`），与 `UserPromptSubmit` 同一份实现；用例断言落在 JSON 结构上 | done |
 
 **已实测（2026-11-15，本机）**
 
@@ -156,6 +157,42 @@ session    user turn  injection  empty  coverage
 
 **仍未解决**：宿主在本次会话里是否真会给 `cwd`/环境变量，要重启后看 stderr 的 `cwd来源=`。
 若三级全落空，下一步是把 wrapper 的 `pwd` 显式传成 `--project` 候选。
+
+### 重启后复验（同日 16:48）：D-1 生效，但暴露出 D-2
+
+```
+session-start:resume   project_id=3ca3f6e1fdd8   chars=661   ids=[mem-21,mem-3,mem-2,mem-22,mem-20]
+```
+
+开场块这次真的产出了（重启前同一入口是 `NULL / 0`），项目身份也解析对了。但接着查
+`~/.workbuddy/projects/*/*.jsonl` 的 59 个 transcript：**一句 `[记忆|会话开始]` 都没有**。
+也就是说 hook 写了 stdout、记了 661 字符，**宿主没把它放进上下文**。
+
+## D-2：`SessionStart` 的输出格式一直是错的（同日发现，已修）
+
+`summary.emit_plain` 的注释写着"宿主文档写的是 stdout 追加到会话上下文……2026-11-17 实机
+确认纯文本通道生效"。**那条依据是错的**。官方 Hooks 文档的「会话启动时注入项目上下文」示例：
+
+```python
+{"continue": True, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "..."}}
+```
+
+`SessionStart` 与 `UserPromptSubmit` 用同一份契约，纯文本 stdout 被宿主忽略。11-17 那次
+"确认开场块进了上下文"与 C-7 的"覆盖率 100%"是同一类误判：看的是手工 wrapper 的输出，
+不是宿主真消费的结果。**这就是为什么 transcript 里 59 个会话一个都没有。**
+
+**修法**：`session_start` 的 `deliver` 从 `emit_plain` 换成 `emit(EVENT, text)`，删掉
+`emit_plain` 这个函数本身（留着就会被再捡起来用）。`emit` 补 `continue: True`。
+用例断言从"stdout 里有字"改成解析 `hookSpecificOutput.additionalContext`——
+断言落在"宿主认的结构"上，而不是"我们写了字"。
+
+**验证**：手工按宿主方式调用，输出 `continue=True / event=SessionStart / chars=661`，
+正文以 `[记忆|会话开始] 项目 agent-memeory-brain` 开头。门禁 `ruff` 0 / `mypy` 0 /
+`pytest` **359 passed**。
+
+**这条修完才算能验 C-7**：在此之前，`prompt_submit` 走 JSON（格式本来就对），但两条通道
+都只有"写日志"的证据，没有"进上下文"的证据。下一次重启后看 transcript 里是否出现
+`[记忆|会话开始]`——那是唯一不能自证的硬指标。
 
 ## 审查记录（P1.5c，独立会话执行，2026-11-17）
 

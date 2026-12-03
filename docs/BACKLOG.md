@@ -90,7 +90,8 @@
 | C-4 | test(hook) | L | 契约 / 记账 / 去重 / fail-open / 预算 / 可见性用例 | 36 条新用例，关键断言做变异测试（改坏必红） | done |
 | C-5 | chore | M | `scripts/coverage.py`：transcript 数分母的覆盖率统计 | 能给出分会话明细；"只有注入没有 transcript" 单独标出 | done |
 | C-6 | chore(host) | L | 宿主配置：两个 wrapper 脚本 + `settings.json` 换掉探针 | hook 由 Git Bash 绝对路径调起，库/解释器走绝对路径 | done（待重启生效） |
-| C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **todo（阻塞在重启 + 真实使用）** |
+| C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **todo（D-1 已修，等重启攒真实数据）** |
+| D-1 | fix(hook) | M | `SessionStart` 真机拿不到 `cwd` → 开场块恒空；覆盖率分子把空注入算成满分 | 项目身份三级兜底（payload → env → 进程 cwd，后两级过 transcript 校验）；覆盖率分子要求 `chars>0` 且与分母同窗口；两类新用例做变异测试必红 | done |
 
 **已实测（2026-11-15，本机）**
 
@@ -112,6 +113,49 @@
 
 **本批明确不做**：`Stop` 自动写入（§10.7 非目标 1）、`PostCompact` 清去重集（已知限制 2）、
 private 分区注入（已知限制 1）、会话累计预算的 12k 降级阶梯（等真实用量）。
+
+## D-1：开场通道其实一次都没通（2026-12-03 复核发现，已修）
+
+**怎么发现的**：查项目进度时直接读库，而不是看文档里的"覆盖率 100%"。
+
+```
+session    user turn  injection  empty  coverage
+6b7c2603           2          0      2        0%
+9e0da25c           2          0      2        0%
+合计：0 行 / 4 轮 = 0.0%     另有 4 行空注入（chars=0）
+（全集口径：0 行 / 212 轮 = 0.0%，另有 8 行空注入）
+```
+
+**根因有两层，互相掩盖**：
+
+1. **真机 `SessionStart` 的 payload 没有可用 `cwd`。** 3 次真实调用的 `injection_log.project_id`
+   全是 `NULL`，而同 session 的 `UserPromptSubmit` 有 `3ca3f6e1fdd8`。手工喂一个带 `cwd` 的
+   payload 立刻出 490 字符 4 条——机制没问题，是输入缺了。开场块只看得见 `global` 分区，
+   而库里 20 条没有一条 global，于是**开场通道从未注入过内容**。
+   P1.5c 记的「11-17 开场块确实进了上下文 4 条」是**手工按宿主方式跑 wrapper** 得到的，
+   不是宿主真调用——这条证据撤回。
+2. **覆盖率分子数的是"行"不是"内容"。** hook 每轮都落一行（`chars=0`），旧口径照样记满分；
+   分子还按会话全量统计、分母按 `--days` 筛，于是读数能出现 **166.7%**。
+
+**修法**（`nebula/hook/common.py:resolve_payload_project`，两个入口共用）：
+
+- 项目身份三级兜底：`payload.cwd` → `WORKBUDDY_PROJECT_DIR`/`CLAUDE_PROJECT_DIR`/`PWD` → 进程 cwd。
+  后两级**必须过 transcript 校验**（`~/.workbuddy/projects/<路径编码>/`），不一致就不采纳——
+  审查 N-3 的"cwd 可能指向别的仓库"仍然成立，失败方向继续是少注入。
+- 拿不到项目时 stderr 写清试过什么，不再只剩"无内容 0ms"。
+- `coverage.py`：分子要求 `chars > 0`，且与分母用同一个 `--days` 窗口；空注入单列一栏。
+
+**验证**：
+
+- 真机形态复现（payload 无 `cwd`，进程 cwd=仓库根）：`开场 4 条 14ms·cwd来源=env:CLAUDE_PROJECT_DIR`。
+- 反例（进程 cwd 指向 envhub、transcript 是本项目）：`无内容 10ms·PWD=F:/VibeCodingProject/envhub
+  与 transcript 目录不符，不采纳`——没有把别人项目的记忆注进来。
+- 门禁：`ruff` 0 / `mypy --strict` 0（39 文件）/ `pytest` **359 passed**（新增 10 条）。
+- 变异测试：`_transcript_confirms` 恒真 → 拒绝用例红；去掉 `chars > 0` → 空注入用例红；
+  去掉分子时间窗 → 窗口用例红。
+
+**仍未解决**：宿主在本次会话里是否真会给 `cwd`/环境变量，要重启后看 stderr 的 `cwd来源=`。
+若三级全落空，下一步是把 wrapper 的 `pwd` 显式传成 `--project` 候选。
 
 ## 审查记录（P1.5c，独立会话执行，2026-11-17）
 

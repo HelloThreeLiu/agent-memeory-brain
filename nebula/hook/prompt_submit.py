@@ -30,9 +30,14 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 
-from nebula.adapter.project import resolve_for_host
 from nebula.core.timeutil import fmt, now_ts, parse_ts
-from nebula.hook.common import HOST_DEFAULT, Outcome, event_notice
+from nebula.hook.common import (
+    HOST_DEFAULT,
+    Outcome,
+    ProjectLookup,
+    event_notice,
+    resolve_payload_project,
+)
 from nebula.hook.db import open_hook_database
 from nebula.hook.dedup import seen_ids
 from nebula.hook.payload import Payload, internal_message, parse, strip_wrappers
@@ -80,7 +85,8 @@ def run(
     stamp = fmt(now) if now is not None else now_ts()
     conn = open_hook_database(db, deadline_ms=SOFT_DEADLINE_MS)
     try:
-        project_id = _project_of(payload.cwd)
+        lookup = _project_of(payload)
+        project_id = lookup.project_id
         seen = seen_ids(conn, session_id=payload.session_id, host=host, now=now)
         result = recall(
             conn,
@@ -118,6 +124,10 @@ def run(
 
     notice = event_notice(payload.event, EVENT)
     detail = _summary(block, result.hits, fresh, delivered, elapsed_ms)
+    # 项目解析失败＝这一轮只查了 global 分区（多半是空的）。不写原因的话，
+    # "没有命中"和"不知道该查哪个项目"在 stderr 里长得一模一样
+    if lookup.note is not None:
+        detail = f"{detail}·{lookup.note}"
     if notice is not None:
         detail = f"{notice}·{detail}"
     return Outcome(block.text or None, line(detail))
@@ -219,13 +229,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _project_of(cwd: str | None) -> str | None:
-    """从 stdin 的 ``cwd`` 解析项目（§10.4）；解析不了或落在非 git 目录时返回 ``None``。
+def _project_of(payload: Payload) -> ProjectLookup:
+    """这一轮属于哪个项目（§10.4），与 ``session_start`` 共用一份兜底链。
 
-    ``None`` 的意思是"只看得见 ``global`` 分区"（§10.6），不是"看全部"。
+    返回值带 ``origin`` / ``note``：拿不到项目时"只看得见 global 分区"（§10.6），
+    而库里常常一条 global 都没有——那就是零注入。把原因留在 stderr，否则现场只有
+    "没有命中"四个字。
     """
-    ref = resolve_for_host(cwd)
-    return None if ref is None else ref.project_id
+    return resolve_payload_project(payload)
 
 
 def _elapsed_ms(started: float) -> float:

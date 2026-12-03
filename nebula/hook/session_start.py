@@ -27,10 +27,9 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 
-from nebula.adapter.project import resolve_for_host
 from nebula.core.timeutil import fmt, now_ts, parse_ts
 from nebula.core.viewer import Viewer
-from nebula.hook.common import HOST_DEFAULT, Outcome, event_notice
+from nebula.hook.common import HOST_DEFAULT, Outcome, event_notice, resolve_payload_project
 from nebula.hook.db import open_hook_database
 from nebula.hook.payload import Payload, parse
 from nebula.hook.render import Block, render_session_block
@@ -61,18 +60,14 @@ def run(
     stamp = fmt(now) if now is not None else now_ts()
     conn = open_hook_database(db, deadline_ms=SOFT_DEADLINE_MS)
     try:
-        ref = resolve_for_host(payload.cwd)
+        lookup = resolve_payload_project(payload)
         # 不传 viewer_session：与 prompt_submit 同口径（private 分区不注入，§10.7 已知限制 1）
-        viewer = Viewer(
-            session_id=None,
-            project_id=None if ref is None else ref.project_id,
-            host=host,
-        )
+        viewer = Viewer(session_id=None, project_id=lookup.project_id, host=host)
         items = core_memories(conn, viewer, now=stamp)
         block = render_session_block(
             [item for item in items if item.pinned],
             [item for item in items if not item.pinned],
-            project_label=None if ref is None else ref.name,
+            project_label=None if lookup.ref is None else lookup.ref.name,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000
         if elapsed_ms > SOFT_DEADLINE_MS:
@@ -86,7 +81,7 @@ def run(
                 conn,
                 block=block,
                 payload=payload,
-                project_id=viewer.project_id,
+                project_id=lookup.project_id,
                 host=host,
                 stamp=stamp,
                 elapsed_ms=elapsed_ms,
@@ -100,6 +95,12 @@ def run(
         detail = f"{detail} {elapsed_ms:.0f}ms"
     else:
         detail = f"无内容 {elapsed_ms:.0f}ms"
+    # 拿不到项目是这个通道最可能的静默失效点（2026-12-03 实测：真机 startup 三次全空）：
+    # 只写"无内容"看不出是"库里没有"还是"不知道这是哪个项目"，那句 note 是唯一线索
+    if lookup.note is not None:
+        detail = f"{detail}·{lookup.note}"
+    elif lookup.origin != "payload":
+        detail = f"{detail}·cwd来源={lookup.origin}"
     if notice is not None:
         detail = f"{notice}·{detail}"
     return Outcome(block.text or None, line(detail))

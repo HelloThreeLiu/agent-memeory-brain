@@ -34,12 +34,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from nebula.core.timeutil import fmt
+from nebula.hook.common import SESSION_START_PREFIX
 from nebula.hook.payload import is_user_turn
 
 DEFAULT_DB = Path.home() / ".nebula" / "memory.db"
 DEFAULT_PROJECTS = Path.home() / ".workbuddy" / "projects"
-
-SESSION_START_PREFIX = "session-start:"
 
 
 def _message_text(record: dict[str, object]) -> str:

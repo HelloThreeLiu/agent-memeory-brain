@@ -93,6 +93,7 @@
 | C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **todo（D-1 已修，等重启攒真实数据）** |
 | D-1 | fix(hook) | M | `SessionStart` 真机拿不到 `cwd` → 开场块恒空；覆盖率分子把空注入算成满分 | 项目身份三级兜底（payload → env → 进程 cwd，后两级过 transcript 校验）；覆盖率分子要求 `chars>0` 且与分母同窗口；两类新用例做变异测试必红 | done |
 | D-2 | fix(hook) | M | `SessionStart` 走纯文本 stdout，宿主不认 → 59 个 transcript 零命中 | 改走 `hookSpecificOutput` 契约（`continue` + `hookEventName` + `additionalContext`），与 `UserPromptSubmit` 同一份实现；用例断言落在 JSON 结构上 | done |
+| D-3 | fix(hook) | M | 开场块落了日志但没进上下文，却仍参与去重 → prompt 通道整会话静默 | 去重两支都排除 `query LIKE 'session-start:%'`；`SESSION_START_PREFIX` 收进 `common` 两处共用；新用例两支各做变异测试必红 | done |
 
 **已实测（2026-11-15，本机）**
 
@@ -193,6 +194,59 @@ session-start:resume   project_id=3ca3f6e1fdd8   chars=661   ids=[mem-21,mem-3,m
 **这条修完才算能验 C-7**：在此之前，`prompt_submit` 走 JSON（格式本来就对），但两条通道
 都只有"写日志"的证据，没有"进上下文"的证据。下一次重启后看 transcript 里是否出现
 `[记忆|会话开始]`——那是唯一不能自证的硬指标。
+
+## D-3：开场块占着去重名额，prompt 通道整会话静默（同日发现，已修）
+
+### 决定性证据：抓到了宿主真实 payload
+
+wrapper 加了临时 dump（`~/.nebula/_probe/`），拿到 17:00:52 那次真实调用：
+
+```json
+{"session_id":"9e0da25c-…","transcript_path":"…","hook_event_name":"SessionStart",
+ "source":"resume","permission_mode":"default","client":"WorkBuddy",
+ "version":"5.11.3","generation_id":"…","model":"deepseek-v4.1-flash"}
+```
+
+两条结论：
+
+1. **payload 里没有 `cwd`** —— D-1 的三级兜底是必需的，不是保险。
+2. **宿主确实调了 hook、拿到 1138 字节合法 JSON、然后没用**。D-2 改格式没解决问题，
+   该通道在本机 5.11.3 上就是不出效果。
+
+### 更坏的一层：它把 prompt 通道也堵死了
+
+用户发「hook 注入现在通了吗」时：
+
+- 手工 `recall` 同一句话 → **命中 mem-3 / mem-2 / mem-20**
+- hook 实际 → `chars=0`，`跳过·已注入`
+
+因为 `seen_ids` 的第一支是 `WHERE session = ?`（无窗口），开场块那 5 条刚刚以同一个
+session 落了日志；第二支的 host 两分钟窗口也命中（开场与 prompt 同一秒）。于是"已注入"
+成立，`fresh` 为空，整轮不注入。**而模型其实一条都没看到。**
+
+链条是：开场块输出未被消费 → 日志照记 → 去重认为已注入 → prompt 通道在整个会话里
+再也说不出这几条。每一步都返回成功。
+
+### 修法
+
+- `dedup.seen_ids` 的**两支都加 `query NOT LIKE 'session-start:%'`**（只改第一支不够：
+  真实场景两支同时命中）
+- `SESSION_START_PREFIX` 收进 `nebula/hook/common.py`，`dedup` 与 `coverage.py` 共用
+  （避免 N-6 那类常量分叉）
+- 新用例 `test_session_start_rows_do_not_suppress_the_first_prompt`；两支各做一次变异，
+  都必红
+- 文档 §10.7「增量去重」补这条例外，并写明**前提与回滚条件**
+
+**验证**：手工按宿主方式调用，输出 `注入 3 条 11ms`（修复前是 `跳过·已注入`）。
+门禁 `ruff` 0 / `mypy` 0 / `pytest` **360 passed**。
+
+### 剩下的判断题（要等下一轮）
+
+prompt 通道现在能产出块了，但**宿主是否消费它**仍然未知——它今天之前没有一次真正输出过
+（全被去重挡住）。下一句话之后看本轮上下文有没有 `[记忆|本次检索]`：
+
+- 有 → 宿主认这套契约，A 档成立；`SessionStart` 单独失效，可以考虑弃用该通道
+- 没有 → 整个 hook 注入在这台机器上不可用，A 档假设要重估，别再改格式浪费时间
 
 ## 审查记录（P1.5c，独立会话执行，2026-11-17）
 

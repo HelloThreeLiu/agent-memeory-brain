@@ -217,6 +217,32 @@ def test_session_dedup_has_no_window(
     assert "跳过·已注入" in outcome.summary
 
 
+def test_session_start_rows_do_not_suppress_the_first_prompt(
+    db_path: Path, write: Write, conn: sqlite3.Connection
+) -> None:
+    """开场块落过日志 ≠ 模型看到过（D-3，2026-12-03 真机）。
+
+    WorkBuddy 5.11.3 收下 ``SessionStart`` 的 ``hookSpecificOutput`` 后没有放进上下文
+    （59 个 transcript 零命中），但 ``_settle`` 照常记了 ``injection_log``。若它参与去重，
+    这几条记忆在整个会话里再也注入不出来——链路上每步都成功，模型一条都看不到。
+    """
+    write("构建命令是 npm run build", scope="global", now=T0)
+    WriteService(conn).log_injection(
+        query="session-start:startup",
+        memory_ids=["mem-1"],
+        chars=40,
+        top_k=5,
+        host="workbuddy",
+        session_id="s-1",
+        now=T0,  # 与下面的 prompt 同一刻：第二支 host 窗口也会命中，两支都得排除
+    )
+
+    outcome = run(_payload("构建命令是什么"), str(db_path), now=T0)
+
+    assert outcome.context is not None
+    assert "跳过·已注入" not in outcome.summary
+
+
 def test_mcp_injection_inside_the_window_suppresses_the_same_item(
     db_path: Path, write: Write, conn: sqlite3.Connection
 ) -> None:

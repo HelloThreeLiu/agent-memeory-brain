@@ -17,6 +17,10 @@ from nebula.hook.payload import Payload
 #: 必须与 MCP 配置里的 ``--host`` 同名：去重集的"最近两分钟"窗口靠它匹配 MCP 落下的行
 HOST_DEFAULT = "workbuddy"
 
+#: ``SessionStart`` 落日志时 ``query`` 的固定前缀（§10.7）。统计脚本靠它把开场注入与
+#: 用户消息轮次分开；去重靠它把开场块排除在外（D-3，见 :mod:`nebula.hook.dedup`）。
+SESSION_START_PREFIX = "session-start:"
+
 #: ``payload.cwd`` 缺失时按序尝试的环境变量（D-1，2026-12-03）。
 #:
 #: 真机数据：3 次 ``SessionStart`` 的 ``injection_log.project_id`` 全是 ``NULL``，

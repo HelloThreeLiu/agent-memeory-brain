@@ -75,6 +75,19 @@ def _logs(conn: sqlite3.Connection) -> list[tuple[str, str | None, str]]:
     return [(str(row["query"]), row["session"], str(row["memory_ids"])) for row in rows]
 
 
+def _context(raw: str) -> str:
+    """从宿主契约里取出注入正文（D-2：``SessionStart`` 也走 ``hookSpecificOutput``）。
+
+    纯文本曾在这里存在过一个版本，代价是 59 个 transcript 里一句开场块都没有——
+    宿主不认的 stdout 等于没输出。所以断言必须落在 JSON 结构上，而不是"stdout 里有字"。
+    """
+    if not raw.strip():
+        return ""
+    payload = json.loads(raw)
+    assert payload["continue"] is True
+    return str(payload["hookSpecificOutput"]["additionalContext"])
+
+
 def _seed(write: Write) -> None:
     """核心 / 本项目 / 他项目 / 私有 / 他宿主 / 全局普通，各一条。"""
     write(
@@ -108,14 +121,15 @@ def test_block_shape_and_project_label(invoke: Invoke, write: Write, tmp_path: P
     root = _project_dir(tmp_path)
 
     code, out, err = invoke(_raw(root))
+    ctx = _context(out)
 
     assert code == 0
-    assert out.startswith("[记忆|会话开始] 项目 demo")
-    assert "〔核心〕" in out
-    assert "〔本项目〕" in out
-    assert "接口统一用 POST" in out
-    assert "构建命令为 npm run build" in out
-    assert len(out) <= SESSION_MAX_CHARS
+    assert ctx.startswith("[记忆|会话开始] 项目 demo")
+    assert "〔核心〕" in ctx
+    assert "〔本项目〕" in ctx
+    assert "接口统一用 POST" in ctx
+    assert "构建命令为 npm run build" in ctx
+    assert len(ctx) <= SESSION_MAX_CHARS
     assert "[nebula-hook] 开场 2 条" in err
 
 
@@ -127,10 +141,12 @@ def test_only_pinned_and_current_project_are_selected(
 
     _, out, _ = invoke(_raw(root))
 
-    assert "npm run make" not in out  # 他项目
-    assert "私密吐槽" not in out  # 他人 private
-    assert "别的宿主的约定" not in out  # 他宿主
-    assert "全局普通背景" not in out  # 全局但既非 pinned 也不属于本项目
+    ctx = _context(out)
+
+    assert "npm run make" not in ctx  # 他项目
+    assert "私密吐槽" not in ctx  # 他人 private
+    assert "别的宿主的约定" not in ctx  # 他宿主
+    assert "全局普通背景" not in ctx  # 全局但既非 pinned 也不属于本项目
 
 
 def test_core_section_comes_first(invoke: Invoke, write: Write, tmp_path: Path) -> None:
@@ -139,8 +155,10 @@ def test_core_section_comes_first(invoke: Invoke, write: Write, tmp_path: Path) 
 
     _, out, _ = invoke(_raw(root))
 
-    assert out.index("〔核心〕") < out.index("〔本项目〕")
-    assert out.index("接口统一用 POST") < out.index("npm run build")
+    ctx = _context(out)
+
+    assert ctx.index("〔核心〕") < ctx.index("〔本项目〕")
+    assert ctx.index("接口统一用 POST") < ctx.index("npm run build")
 
 
 # --------------------------------------------------------- 日志与不记账（§10.7）

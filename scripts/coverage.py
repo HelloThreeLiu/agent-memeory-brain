@@ -12,6 +12,10 @@
 分子口径（评审 n-2）：只数 ``query`` 不以 ``session-start:`` 开头、且 ``session`` 非空的
 行——前者排除开场注入，后者排除 B 档 MCP 的主动 recall（它不带 session）。
 
+开场行**不计入分子，但必须单列**（第二轮审查 N-1）：开场块产出过内容的（``chars>0``）
+与恒空的（``chars=0``，2026-12-03 之前 6 行真实调用全是这种）各报一行。不列的话，开场
+通道再整条失效时这个脚本不会有任何异常读数——而它正是 C-7 的验收工具。
+
 用法：
 
     python scripts/coverage.py                      # 默认库与默认 transcript 目录
@@ -88,10 +92,13 @@ def _not_before(record: dict[str, object], since: float) -> bool:
     return float(stamp) / 1000 >= since
 
 
-def _injections(db: Path, *, since: float | None = None, empty: bool = False) -> dict[str, int]:
-    """会话 → 注入行数。默认只数**真的注入了内容**的行（``chars > 0``）。
+def _per_session(
+    db: Path, *, opening: bool, empty: bool, since: float | None
+) -> dict[str, int]:
+    """会话 → ``injection_log`` 行数。
 
-    两个口径修正（2026-12-03）：
+    ``opening`` 选开场行（``session-start:``）还是用户消息轮次的行；``empty`` 选
+    ``chars = 0`` 的行。默认口径（两者皆否）只数**真的注入了内容**的行（``chars > 0``）：
 
     1. **``chars > 0``**：分子原来只数"落了几行"，而 hook 每轮都落行、内容却可能是
        0 字节（拿不到项目时开场块恒空）。那样覆盖率永远是 100%，实际上下文里一个字
@@ -106,9 +113,12 @@ def _injections(db: Path, *, since: float | None = None, empty: bool = False) ->
     uri = f"file:{db.resolve().as_posix()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
+        # 拼进 SQL 的只有字面量，值全部走 ?
         sql = (
             "SELECT session, COUNT(*) AS n FROM injection_log "
-            "WHERE session IS NOT NULL AND query NOT LIKE ? AND chars "
+            "WHERE session IS NOT NULL AND query "
+            + ("LIKE ?" if opening else "NOT LIKE ?")
+            + " AND chars "
             + ("= 0" if empty else "> 0")
         )
         params: list[object] = [f"{SESSION_START_PREFIX}%"]
@@ -122,6 +132,16 @@ def _injections(db: Path, *, since: float | None = None, empty: bool = False) ->
     return {str(session): int(count) for session, count in rows}
 
 
+def _injections(db: Path, *, since: float | None = None, empty: bool = False) -> dict[str, int]:
+    """会话 → 用户消息轮次的行数（分子；``empty=True`` 时是其中的空注入）。"""
+    return _per_session(db, opening=False, empty=empty, since=since)
+
+
+def _openings(db: Path, *, since: float | None = None, empty: bool = False) -> dict[str, int]:
+    """会话 → 开场行的行数（``empty=True`` 时是其中没产出内容的）。"""
+    return _per_session(db, opening=True, empty=empty, since=since)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="A 档注入覆盖率（§10.7 验收 1）")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="记忆库路径")
@@ -133,8 +153,10 @@ def main(argv: list[str] | None = None) -> int:
     transcripts = sorted(Path(args.projects).glob("*/*.jsonl"))
     counted = _injections(Path(args.db), since=cutoff)
     empties = _injections(Path(args.db), since=cutoff, empty=True)
+    opened = _openings(Path(args.db), since=cutoff)
+    unopened = _openings(Path(args.db), since=cutoff, empty=True)
 
-    rows: list[tuple[str, int, int, int]] = []
+    rows: list[tuple[str, int, int, int, int, int]] = []
     for transcript in transcripts:
         try:
             modified = transcript.stat().st_mtime
@@ -146,23 +168,30 @@ def main(argv: list[str] | None = None) -> int:
         turns = _user_turns(transcript, since=cutoff)
         hooked = counted.get(session, 0)
         blank = empties.get(session, 0)
-        if turns == 0 and hooked == 0 and blank == 0:
+        opening = opened.get(session, 0)
+        opening_blank = unopened.get(session, 0)
+        if not (turns or hooked or blank or opening or opening_blank):
             continue
-        rows.append((session, turns, hooked, blank))
+        rows.append((session, turns, hooked, blank, opening, opening_blank))
 
     if not rows:
         print("没有可统计的会话：检查 --projects 与 --days")
         return 0
 
-    print(f"{'session':<10}{'user turn':>10}{'injection':>11}{'empty':>7}{'coverage':>10}")
-    total_turns = total_hooked = total_blank = 0
-    for session, turns, hooked, blank in rows:
+    print(
+        f"{'session':<10}{'user turn':>10}{'injection':>11}{'empty':>7}"
+        f"{'opening':>8}{'coverage':>10}"
+    )
+    total_turns = total_hooked = total_blank = total_opening = total_opening_blank = 0
+    for session, turns, hooked, blank, opening, opening_blank in rows:
         total_turns += turns
         total_hooked += hooked
         total_blank += blank
+        total_opening += opening
+        total_opening_blank += opening_blank
         ratio = f"{hooked / turns:.0%}" if turns else "—"
         flag = "" if turns and hooked <= turns else "  ← 行数超过轮次，口径要复核"
-        print(f"{session[:8]:<10}{turns:>10}{hooked:>11}{blank:>7}{ratio:>10}{flag}")
+        print(f"{session[:8]:<10}{turns:>10}{hooked:>11}{blank:>7}{opening:>8}{ratio:>10}{flag}")
 
     ratio = f"{total_hooked / total_turns:.1%}" if total_turns else "—"
     print(f"\n合计：{total_hooked} 行 / {total_turns} 轮 = **{ratio}**（门槛 80%）")
@@ -170,13 +199,19 @@ def main(argv: list[str] | None = None) -> int:
         # 空注入 = hook 跑了、账也记了，但上下文里一个字都没进去。分子不数它，
         # 但它必须单独可见：它比"没跑"更能说明系统坏了（2026-12-03 全是这种）
         print(f"另有 {total_blank} 行空注入（chars=0，未进上下文），不计入分子")
-    orphans = set(counted) - {session for session, _, _, _ in rows}
+    if total_opening or total_opening_blank:
+        print(
+            f"另有 {total_opening} 行开场注入（chars>0，不计入分子）、"
+            f"{total_opening_blank} 行空开场（chars=0，开场块没产出内容）"
+        )
+    orphans = set(counted) - {row[0] for row in rows}
     if orphans:
         rows_sum = sum(counted[session] for session in orphans)
         # 只有注入、没有 transcript：通常来自本机冒烟或另一个宿主写进同一个库。
         # 不计入分子——否则分母不变而分子变大，覆盖率会显得比实际好
         print(f"另有 {rows_sum} 行注入没有对应 transcript（{len(orphans)} 个 session），未计入")
     print("口径：分母=transcript 的真实 user turn；分子=session 非空、非开场且 chars>0 的行")
+    print("     开场行单列，不计入分子")
     return 0
 
 

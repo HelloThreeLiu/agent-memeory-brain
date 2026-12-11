@@ -29,7 +29,13 @@ from datetime import datetime
 
 from nebula.core.timeutil import fmt, now_ts, parse_ts
 from nebula.core.viewer import Viewer
-from nebula.hook.common import HOST_DEFAULT, Outcome, event_notice, resolve_payload_project
+from nebula.hook.common import (
+    HOST_DEFAULT,
+    SESSION_START_PREFIX,
+    Outcome,
+    event_notice,
+    resolve_payload_project,
+)
 from nebula.hook.db import open_hook_database
 from nebula.hook.payload import Payload, parse
 from nebula.hook.render import Block, render_session_block
@@ -39,9 +45,6 @@ from nebula.store.write_service import WriteService
 
 #: 自身耗时软上限（与 prompt_submit 同口径）
 SOFT_DEADLINE_MS = 5000
-
-#: ``query`` 的固定前缀；``<source>`` 取 ``startup`` / ``resume`` / ``clear``
-QUERY_PREFIX = "session-start"
 
 #: 本入口服务的事件名（N-9）
 EVENT = "SessionStart"
@@ -120,7 +123,8 @@ def _settle(
     moment = parse_ts(stamp)
     try:
         WriteService(conn).log_injection(
-            query=f"{QUERY_PREFIX}:{payload.source or 'unknown'}",
+            # 标记常量与去重、覆盖率脚本共用一份：各写一遍，改一处漏一处就是静默失效
+            query=f"{SESSION_START_PREFIX}{payload.source or 'unknown'}",
             memory_ids=[hit.id for hit in block.hits],
             chars=block.chars,
             top_k=CORE_PINNED + CORE_PROJECT,

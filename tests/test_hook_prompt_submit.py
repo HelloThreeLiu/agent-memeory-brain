@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from nebula.core.timeutil import fmt
+from nebula.hook.common import CWD_ENV_KEYS, _encode
 from nebula.hook.db import HOOK_BUSY_TIMEOUT_MS, open_hook_database
 from nebula.hook.payload import (
     Payload,
@@ -280,6 +281,51 @@ def test_mcp_injection_outside_the_window_does_not_suppress(
     outcome = run(_payload("构建命令是什么"), str(db_path), now=T0)
 
     assert outcome.context is not None
+
+
+# ------------------------------------------------- 项目身份兜底（D-1，入口级）
+
+
+def test_payload_without_cwd_resolves_the_project_from_the_host_env(
+    db_path: Path,
+    write: Write,
+    conn: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """payload 没有 cwd 时，与 session_start 共用同一条兜底链。
+
+    第二轮审查 M-4：把 ``prompt_submit`` 的解析退回"只认 payload.cwd"后全量用例照样
+    全绿。本项目分区看得见 = 项目身份解析对了；退回去就只剩 global 分区，无命中。
+    """
+    root = tmp_path / "demo"
+    (root / ".nebula").mkdir(parents=True)
+    (root / ".nebula" / "project.json").write_text(
+        json.dumps({"project_id": "p-demo"}), encoding="utf-8"
+    )
+    folder = tmp_path / "projects" / _encode(root)
+    folder.mkdir(parents=True)
+    transcript = folder / "s-1.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "message", "role": "user", "cwd": str(root)}) + "\n", encoding="utf-8"
+    )
+    write("构建命令为 npm run build", scope="project", project_id="p-demo", now=T0)
+    for key in CWD_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    monkeypatch.chdir(tmp_path)
+
+    payload = Payload(
+        event="UserPromptSubmit",
+        session_id="s-1",
+        cwd=None,
+        prompt="构建命令是什么",
+        transcript_path=str(transcript),
+    )
+    outcome = run(payload, str(db_path), now=T0)
+
+    assert outcome.context is not None and "npm run build" in outcome.context
+    assert conn.execute("SELECT project_id FROM injection_log").fetchone()[0] == "p-demo"
 
 
 # --------------------------------------------------------------- 零命中 / 失败

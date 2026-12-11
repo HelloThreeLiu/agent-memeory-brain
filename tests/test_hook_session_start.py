@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from nebula.core.viewer import Viewer
+from nebula.hook.common import CWD_ENV_KEYS, _encode
 from nebula.hook.payload import parse
 from nebula.hook.render import SESSION_MAX_CHARS
 from nebula.hook.session_start import main, run
@@ -55,6 +56,42 @@ def _raw(cwd: Path, *, session: str = "s-1", source: str = "startup") -> str:
     )
 
 
+def _raw_without_cwd(transcript: str, *, session: str = "s-1", source: str = "resume") -> str:
+    """真机形态：WorkBuddy 给 ``SessionStart`` 的 payload 里没有 ``cwd``。"""
+    return json.dumps(
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "transcript_path": transcript,
+            "source": source,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _transcript_of(tmp_path: Path, session_dir: Path) -> str:
+    """按宿主真实形态造 transcript：放在 ``projects/<路径编码>/`` 下，记录里带会话 cwd。"""
+    raw = str(session_dir)
+    folder = tmp_path / "projects" / _encode(session_dir)
+    folder.mkdir(parents=True)
+    path = folder / "s-1.jsonl"
+    path.write_text(
+        json.dumps({"type": "session-meta", "sessionId": "s-1"})
+        + "\n"
+        + json.dumps({"type": "message", "role": "user", "cwd": raw[:1].lower() + raw[1:]})
+        + "\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """清掉真实环境里的宿主变量 / PWD：项目身份的用例不能被开发机的环境影响。"""
+    for key in CWD_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture()
 def invoke(monkeypatch: pytest.MonkeyPatch, db_path: Path) -> Invoke:
     def _invoke(raw: str) -> tuple[int, str, str]:
@@ -76,15 +113,17 @@ def _logs(conn: sqlite3.Connection) -> list[tuple[str, str | None, str]]:
 
 
 def _context(raw: str) -> str:
-    """从宿主契约里取出注入正文（D-2：``SessionStart`` 也走 ``hookSpecificOutput``）。
+    """从宿主契约里取出注入正文（D-2：``SessionStart`` 走 ``hookSpecificOutput``）。
 
-    纯文本曾在这里存在过一个版本，代价是 59 个 transcript 里一句开场块都没有——
-    宿主不认的 stdout 等于没输出。所以断言必须落在 JSON 结构上，而不是"stdout 里有字"。
+    断言落在宿主要认的 JSON 结构上，而不是"stdout 里有字"——三个字段逐个核对：
+    ``hookEventName`` 少了宿主就不认这次输出（P1.5c 评审 m-4），而它是这里唯一没法从
+    正文里看出来的字段。
     """
     if not raw.strip():
         return ""
     payload = json.loads(raw)
     assert payload["continue"] is True
+    assert payload["hookSpecificOutput"]["hookEventName"] == "SessionStart"
     return str(payload["hookSpecificOutput"]["additionalContext"])
 
 
@@ -159,6 +198,80 @@ def test_core_section_comes_first(invoke: Invoke, write: Write, tmp_path: Path) 
 
     assert ctx.index("〔核心〕") < ctx.index("〔本项目〕")
     assert ctx.index("接口统一用 POST") < ctx.index("npm run build")
+
+
+# ------------------------------------------------- 项目身份兜底（D-1，入口级）
+
+
+def test_payload_without_cwd_resolves_the_project_from_the_host_env(
+    invoke: Invoke,
+    write: Write,
+    tmp_path: Path,
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真机形态走完整入口：payload 没有 cwd，项目身份只能靠宿主给的环境变量。
+
+    第二轮审查 M-4：把 ``session_start`` 的解析退回"只认 payload.cwd"时，此前的用例
+    全绿——它们每一条的 payload 都带着 cwd。这里不带，退回去就会变成"无内容"。
+    """
+    _seed(write)
+    root = _project_dir(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    monkeypatch.chdir(tmp_path)  # 进程 cwd 不是任何项目，排除第三级
+
+    code, out, err = invoke(_raw_without_cwd(_transcript_of(tmp_path, root)))
+
+    ctx = _context(out)
+    assert code == 0
+    assert ctx.startswith("[记忆|会话开始] 项目 demo")
+    assert "构建命令为 npm run build" in ctx  # 本项目分区看得见 = 项目身份解析对了
+    assert "cwd来源=env:CLAUDE_PROJECT_DIR" in err
+    assert conn.execute("SELECT project_id FROM injection_log").fetchone()[0] == "p-demo"
+
+
+def test_payload_without_cwd_falls_back_to_the_process_cwd(
+    invoke: Invoke,
+    write: Write,
+    tmp_path: Path,
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed(write)
+    root = _project_dir(tmp_path)
+    monkeypatch.chdir(root)
+
+    code, out, err = invoke(_raw_without_cwd(_transcript_of(tmp_path, root)))
+
+    assert code == 0
+    assert "构建命令为 npm run build" in _context(out)
+    assert "cwd来源=process" in err
+    assert conn.execute("SELECT project_id FROM injection_log").fetchone()[0] == "p-demo"
+
+
+def test_payload_without_cwd_and_a_foreign_candidate_injects_nothing(
+    invoke: Invoke,
+    write: Write,
+    tmp_path: Path,
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """候选指向别的仓库时不许注错：只给 global 的置顶项，且日志里的 project_id 留空。"""
+    _seed(write)
+    root = _project_dir(tmp_path)
+    elsewhere = _project_dir(tmp_path, project_id="p-other", name="elsewhere")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(elsewhere))
+    monkeypatch.chdir(tmp_path)
+
+    code, out, err = invoke(_raw_without_cwd(_transcript_of(tmp_path, root)))
+
+    ctx = _context(out)
+    assert code == 0
+    assert "npm run make" not in ctx  # 别人项目的记忆
+    assert "构建命令为 npm run build" not in ctx  # 候选被否决后没有项目身份，本项目分区也不可见
+    assert "接口统一用 POST" in ctx  # global 置顶项照常
+    assert "不符" in err
+    assert conn.execute("SELECT project_id FROM injection_log").fetchone()[0] is None
 
 
 # --------------------------------------------------------- 日志与不记账（§10.7）

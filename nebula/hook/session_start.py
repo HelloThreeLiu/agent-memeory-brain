@@ -11,11 +11,11 @@
    它们永久失效。
 
 也**不查去重集**：resume / compact 之后上下文里的内容可能已经没了，按 per-session
-去重抑制重注入会让开场块彻底消失。
+去重抑制重注入会让开场块彻底消失。反过来，它落下的行**也不进去重集**（D-3，见
+:mod:`nebula.hook.dedup`）：本机 ``resume`` 形态下开场块没有进过上下文，日志却照记。
 
 顺序上有一条是审查换来的（M-4 / 剩余风险 1）：**先写 stdout、后落日志**。开场块只有
-真的输出成功才允许进 `injection_log`，否则它会被去重集记成"本会话已注入"——而模型
-根本没看到，那几条最重要的记忆就永久静默了。
+真的输出成功才允许进 `injection_log`——写都没写出去的，不能被统计成"开场块产出过"。
 """
 
 from __future__ import annotations
@@ -27,22 +27,24 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 
-from nebula.adapter.project import resolve_for_host
 from nebula.core.timeutil import fmt, now_ts, parse_ts
 from nebula.core.viewer import Viewer
-from nebula.hook.common import HOST_DEFAULT, Outcome, event_notice
+from nebula.hook.common import (
+    HOST_DEFAULT,
+    SESSION_START_PREFIX,
+    Outcome,
+    event_notice,
+    resolve_payload_project,
+)
 from nebula.hook.db import open_hook_database
 from nebula.hook.payload import Payload, parse
 from nebula.hook.render import Block, render_session_block
-from nebula.hook.summary import emit_plain, failure, line, note, utf8_streams
+from nebula.hook.summary import emit, failure, line, note, utf8_streams
 from nebula.recall.core import CORE_PINNED, CORE_PROJECT, core_memories
 from nebula.store.write_service import WriteService
 
 #: 自身耗时软上限（与 prompt_submit 同口径）
 SOFT_DEADLINE_MS = 5000
-
-#: ``query`` 的固定前缀；``<source>`` 取 ``startup`` / ``resume`` / ``clear``
-QUERY_PREFIX = "session-start"
 
 #: 本入口服务的事件名（N-9）
 EVENT = "SessionStart"
@@ -61,18 +63,14 @@ def run(
     stamp = fmt(now) if now is not None else now_ts()
     conn = open_hook_database(db, deadline_ms=SOFT_DEADLINE_MS)
     try:
-        ref = resolve_for_host(payload.cwd)
+        lookup = resolve_payload_project(payload)
         # 不传 viewer_session：与 prompt_submit 同口径（private 分区不注入，§10.7 已知限制 1）
-        viewer = Viewer(
-            session_id=None,
-            project_id=None if ref is None else ref.project_id,
-            host=host,
-        )
+        viewer = Viewer(session_id=None, project_id=lookup.project_id, host=host)
         items = core_memories(conn, viewer, now=stamp)
         block = render_session_block(
             [item for item in items if item.pinned],
             [item for item in items if not item.pinned],
-            project_label=None if ref is None else ref.name,
+            project_label=None if lookup.ref is None else lookup.ref.name,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000
         if elapsed_ms > SOFT_DEADLINE_MS:
@@ -86,7 +84,7 @@ def run(
                 conn,
                 block=block,
                 payload=payload,
-                project_id=viewer.project_id,
+                project_id=lookup.project_id,
                 host=host,
                 stamp=stamp,
                 elapsed_ms=elapsed_ms,
@@ -100,6 +98,12 @@ def run(
         detail = f"{detail} {elapsed_ms:.0f}ms"
     else:
         detail = f"无内容 {elapsed_ms:.0f}ms"
+    # 拿不到项目是这个通道最可能的静默失效点（2026-12-03 实测：真机 startup 三次全空）：
+    # 只写"无内容"看不出是"库里没有"还是"不知道这是哪个项目"，那句 note 是唯一线索
+    if lookup.note is not None:
+        detail = f"{detail}·{lookup.note}"
+    elif lookup.origin != "payload":
+        detail = f"{detail}·cwd来源={lookup.origin}"
     if notice is not None:
         detail = f"{notice}·{detail}"
     return Outcome(block.text or None, line(detail))
@@ -119,7 +123,8 @@ def _settle(
     moment = parse_ts(stamp)
     try:
         WriteService(conn).log_injection(
-            query=f"{QUERY_PREFIX}:{payload.source or 'unknown'}",
+            # 标记常量与去重、覆盖率脚本共用一份：各写一遍，改一处漏一处就是静默失效
+            query=f"{SESSION_START_PREFIX}{payload.source or 'unknown'}",
             memory_ids=[hit.id for hit in block.hits],
             chars=block.chars,
             top_k=CORE_PINNED + CORE_PROJECT,
@@ -154,7 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parse(sys.stdin.read()),
             args.db,
             host=args.host,
-            deliver=emit_plain,
+            deliver=lambda text: emit(EVENT, text),
         )
     except Exception as exc:
         note(failure(exc))

@@ -4,13 +4,23 @@ B 档模型自己决定查不查，不存在重复；A 档每轮都跑，同一�
 
 去重集 = 本会话已注入（**无时间窗口**）∪ 最近两分钟任意同 host 注入。
 
-两个刻意选择：
+三个刻意选择：
 
 1. **本会话无窗口**：上下文里已经有了，重注入纯属浪费 token；滚动窗口还会让重注入
    逐条错开发生。会话结束 ``session_id`` 变化，去重集自然重置。
 2. **补一个 host 时间窗口**：MCP 侧不带 session（§10.7 已知限制 1），``session = ?``
    永远匹配不到 ``NULL`` 行，只能靠"同 host + 两分钟"兜住"模型刚查过、hook 立刻
    再注入一遍"的竞态。
+3. **``SessionStart`` 的行不参与去重**（D-3，2026-12-03）：这条例外是被真机数据逼出来的。
+   本机 WorkBuddy 5.11.3 在 ``resume`` 形态下调完 ``SessionStart`` hook、拿到合法
+   ``hookSpecificOutput`` 后，**模型自报上下文里没有这块内容**（2026-12-03 17:10 / 17:19
+   两次），而 ``_settle`` 照常落了 ``injection_log``。于是开场块那 5 条被记成"本会话已
+   注入"，prompt 通道在**整个会话里**再也注入不出它们——链路上每一步都返回成功，模型
+   却一条都看不到。排除之后，开场块对去重的贡献归零，prompt 通道至少能用自己的检索
+   结果说话。
+   **前提**：该通道的输出未被宿主消费。目前只在 ``resume`` 形态下有模型自报支持；
+   ``startup`` 形态未复验。宿主在某种形态下消费了它，这条排除会让开场内容在首轮再出现
+   一次（重复而非丢失）——确认之后应把排除收窄到确认无效的形态。
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from nebula.core.timeutil import fmt, now_ts, parse_ts
+from nebula.hook.common import SESSION_START_PREFIX
 
 #: MCP 竞态窗口。两分钟足够覆盖"查完立刻说话"的间隔，又不至于把上一轮的消息也算进来。
 DEDUP_WINDOW_SECONDS = 120
@@ -58,9 +69,9 @@ def seen_ids(
             """
             SELECT DISTINCT je.value AS memory_id
             FROM injection_log AS il, json_each(il.memory_ids) AS je
-            WHERE il.session = ?
+            WHERE il.session = ? AND il.query NOT LIKE ?
             """,
-            (session_id,),
+            (session_id, f"{SESSION_START_PREFIX}%"),
         ).fetchall()
         ids.update(str(row["memory_id"]) for row in rows)
 
@@ -68,9 +79,9 @@ def seen_ids(
         """
         SELECT DISTINCT je.value AS memory_id
         FROM injection_log AS il, json_each(il.memory_ids) AS je
-        WHERE il.host = ? AND il.ts >= ? AND il.ts <= ?
+        WHERE il.host = ? AND il.ts >= ? AND il.ts <= ? AND il.query NOT LIKE ?
         """,
-        (host, cutoff, stamp),
+        (host, cutoff, stamp, f"{SESSION_START_PREFIX}%"),
     ).fetchall()
     ids.update(str(row["memory_id"]) for row in rows)
     return ids

@@ -36,15 +36,16 @@ def failure(exc: BaseException) -> str:
 def emit(event: str, context: str) -> bool:
     """把注入块写到 stdout（``hookSpecificOutput`` 契约）。返回是否写成功。
 
-    两个字段都是必须的，缺一个宿主就静默不注入：
+    - ``hookEventName`` **必带**：少了它宿主不认这次输出，表现是"hook 跑了但什么都没
+      注入"（P1.5c 评审 m-4）。
+    - ``continue`` **可选**：两家宿主文档（Claude Code、WorkBuddy）都注明默认 ``true``，
+      官方的 ``SessionStart`` 示例也不带它。这里带上只是跟示例对齐，别把它当成契约要求。
 
-    - ``hookEventName``：少了它宿主不认这个字段，表现是"hook 跑了但什么都没注入"；
-    - ``continue``：官方示例里带的，缺了行为未定义，跟着示例走。
-
-    **``SessionStart`` 也必须走这里**（D-2，2026-12-03）。原实现给它走纯文本，依据是
-    "宿主文档写的是 stdout 追加到会话上下文"——那条依据是错的，官方 Hooks 文档的
-    「会话启动时注入项目上下文」示例用的就是这份 JSON。后果：59 个 transcript 里
-    一句开场块都没有，而 ``injection_log`` 因为"写 stdout 成功"照样记了 661 字符。
+    ``SessionStart`` 与 ``UserPromptSubmit`` 都走这里（D-2，2026-12-03）。两个事件在两家
+    文档里的输出契约相同：``hookSpecificOutput.additionalContext`` 是主通道，没解析成
+    JSON 的 stdout 作为纯文本**兜底**上下文——所以原先的纯文本写法并不是"格式错了"。
+    D-2 改成 JSON 之后，本机 ``resume`` 形态的开场块仍然没有进上下文，根因未明（见
+    BACKLOG D-2 / D-4）。这里只陈述事实，免得下一个人照着一条错误的注释再去改格式。
     """
     payload = {
         "continue": True,
@@ -61,8 +62,10 @@ def _write(text: str) -> bool:
     1. **退出码不能变成 120**。CPython 退出时会再 flush 一次 ``sys.stdout``，那次失败
        会把退出码改成 120——"永远退出 0"（§10.7）当场破功。把 ``sys.stdout`` 换成
        ``StringIO``，退出时 flush 的是它，不再失败。
-    2. **写不出去就别记账**。调用方按返回值决定要不要落 ``injection_log``：否则这些 id
-       在去重集里被记成"本会话已注入"，而模型其实没看到——永久静默（审查「剩余风险 1」）。
+    2. **写不出去就别落日志**。调用方按返回值决定要不要落 ``injection_log``。
+       ``prompt_submit`` 的行进去重集：写不出去还记，这些 id 就被当成"本会话已注入"，
+       而模型其实没看到——永久静默（审查「剩余风险 1」）。``session_start`` 的行自 D-3
+       起不参与去重，但记了就会被统计成"开场块产出过"，同样是假账。
     """
     try:
         sys.stdout.write(text)

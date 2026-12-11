@@ -223,9 +223,9 @@ def test_session_start_rows_do_not_suppress_the_first_prompt(
 ) -> None:
     """开场块落过日志 ≠ 模型看到过（D-3，2026-12-03 真机）。
 
-    WorkBuddy 5.11.3 收下 ``SessionStart`` 的 ``hookSpecificOutput`` 后没有放进上下文
-    （59 个 transcript 零命中），但 ``_settle`` 照常记了 ``injection_log``。若它参与去重，
-    这几条记忆在整个会话里再也注入不出来——链路上每步都成功，模型一条都看不到。
+    WorkBuddy 5.11.3 在 ``resume`` 形态下收下 ``SessionStart`` 的 ``hookSpecificOutput``
+    后没有放进上下文（模型自报），但 ``_settle`` 照常记了 ``injection_log``。若它参与
+    去重，这几条记忆在整个会话里再也注入不出来——链路上每步都成功，模型一条都看不到。
     """
     write("构建命令是 npm run build", scope="global", now=T0)
     WriteService(conn).log_injection(

@@ -90,10 +90,15 @@
 | C-4 | test(hook) | L | 契约 / 记账 / 去重 / fail-open / 预算 / 可见性用例 | 36 条新用例，关键断言做变异测试（改坏必红） | done |
 | C-5 | chore | M | `scripts/coverage.py`：transcript 数分母的覆盖率统计 | 能给出分会话明细；"只有注入没有 transcript" 单独标出 | done |
 | C-6 | chore(host) | L | 宿主配置：两个 wrapper 脚本 + `settings.json` 换掉探针 | hook 由 Git Bash 绝对路径调起，库/解释器走绝对路径 | done（待重启生效） |
-| C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **doing（2026-12-03 起可攒；prompt 通道已生效，`SessionStart` 仍无效）** |
+| C-7 | test(e2e) | L | 实机连续使用的验收数据 | 覆盖率 ≥80%、每轮 ≤600 字符、`open→stdout` p95 <200ms、`feedback` ≥1 | **doing（2026-12-03 起可攒；prompt 通道已生效，`SessionStart` 在 `resume` 形态下未进上下文、`startup` 待复验）** |
 | D-1 | fix(hook) | M | `SessionStart` 真机拿不到 `cwd` → 开场块恒空；覆盖率分子把空注入算成满分 | 项目身份三级兜底（payload → env → 进程 cwd，后两级过 transcript 校验）；覆盖率分子要求 `chars>0` 且与分母同窗口；两类新用例做变异测试必红 | done |
-| D-2 | fix(hook) | M | `SessionStart` 走纯文本 stdout，宿主不认 → 59 个 transcript 零命中 | 改走 `hookSpecificOutput` 契约（`continue` + `hookEventName` + `additionalContext`），与 `UserPromptSubmit` 同一份实现；用例断言落在 JSON 结构上 | done |
+| D-2 | fix(hook) | M | `SessionStart` 开场块没进上下文，当时归因于纯文本 stdout 的格式 | 改走 `hookSpecificOutput` 契约（`continue` + `hookEventName` + `additionalContext`），与 `UserPromptSubmit` 同一份实现；用例断言落在 JSON 结构上 | done（格式已改；**根因未证实**——纯文本同样是两家文档支持的形态，见下 D-2 的更正） |
 | D-3 | fix(hook) | M | 开场块落了日志但没进上下文，却仍参与去重 → prompt 通道整会话静默 | 去重两支都排除 `query LIKE 'session-start:%'`；`SESSION_START_PREFIX` 收进 `common` 两处共用；新用例两支各做变异测试必红 | done |
+| D-5 | fix(hook) | M | PR #15 第二轮审查（2026-12-11）：transcript 校验的子串兜底会采纳错项目；env 候选被否决即 `return`，堵死后级；缺 `CODEBUDDY_PROJECT_DIR` | 校验按 `project_id` 比（读 transcript 头部的会话 `cwd`）；否决只针对该候选；补环境变量；存活的变异全部必红 | done |
+| D-6 | test(hook) | M | 同上：D-1 / D-2 的修复没有入口级回归用例，把两个入口的修复整体撤掉全量仍全绿 | 两个入口各有「payload 不带 `cwd`」用例；env 级拒绝、`hookEventName` 断言补齐 | done |
+| D-7 | chore | S | 同上：覆盖率脚本看不见任何开场行（含 `chars=0` 的） | 开场注入与空开场单列 | done |
+| D-8 | fix(hook) | L | 同上：行类型靠 `query` 前缀区分，用户原话以 `session-start:` 开头会被当成开场行（不进去重集、不进分子） | `injection_log` 加 `kind` 列，去重与覆盖率按列判定 | backlog |
+| D-9 | test(e2e) | M | 同上：`SessionStart` 各形态是否进上下文未定——只有 `resume` 的模型自报，`startup` 未复验 | {纯文本, JSON} × {startup, resume} 四格模型自报对照；据此决定是否停用该通道、是否把去重排除收窄到 `resume` | todo |
 
 **已实测（2026-11-15，本机）**
 
@@ -111,6 +116,7 @@
 
 - ~~重启 WorkBuddy~~：已完成，2026-11-17 审查会话确认**开场块确实进了上下文**
   （`[记忆|会话开始] 项目 agent-memeory-brain` + 4 条）——`SessionStart` 的纯文本 stdout 通道成立。
+  （**2026-12-03 撤回**：那次是手工跑 wrapper，不是宿主真调用，见 D-1。）
 - 覆盖率还差数据：近 2 天只有 3 轮（2 行注入，66.7%），样本太小，C-7 继续等真实使用。
 
 **本批明确不做**：`Stop` 自动写入（§10.7 非目标 1）、`PostCompact` 清去重集（已知限制 2）、
@@ -130,8 +136,9 @@ session    user turn  injection  empty  coverage
 
 **根因有两层，互相掩盖**：
 
-1. **真机 `SessionStart` 的 payload 没有可用 `cwd`。** 3 次真实调用的 `injection_log.project_id`
-   全是 `NULL`，而同 session 的 `UserPromptSubmit` 有 `3ca3f6e1fdd8`。手工喂一个带 `cwd` 的
+1. **真机 `SessionStart` 的 payload 没有可用 `cwd`。** 6 行真实调用（3 个会话：5 次 `resume` +
+   1 次 `startup`）的 `injection_log.project_id` 全是 `NULL`，而同 session 的 `UserPromptSubmit`
+   有 `3ca3f6e1fdd8`。手工喂一个带 `cwd` 的
    payload 立刻出 490 字符 4 条——机制没问题，是输入缺了。开场块只看得见 `global` 分区，
    而库里 20 条没有一条 global，于是**开场通道从未注入过内容**。
    P1.5c 记的「11-17 开场块确实进了上下文 4 条」是**手工按宿主方式跑 wrapper** 得到的，
@@ -141,23 +148,29 @@ session    user turn  injection  empty  coverage
 
 **修法**（`nebula/hook/common.py:resolve_payload_project`，两个入口共用）：
 
-- 项目身份三级兜底：`payload.cwd` → `WORKBUDDY_PROJECT_DIR`/`CLAUDE_PROJECT_DIR`/`PWD` → 进程 cwd。
-  后两级**必须过 transcript 校验**（`~/.workbuddy/projects/<路径编码>/`），不一致就不采纳——
+- 项目身份三级兜底：`payload.cwd` → `CODEBUDDY_PROJECT_DIR`/`WORKBUDDY_PROJECT_DIR`/
+  `CLAUDE_PROJECT_DIR`/`PWD` → 进程 cwd。
+  后两级**必须过 transcript 校验**，不一致就不采纳——
   审查 N-3 的"cwd 可能指向别的仓库"仍然成立，失败方向继续是少注入。
+  （校验方式在 2026-12-11 改为按 `project_id` 比，见审查记录 M-1。）
 - 拿不到项目时 stderr 写清试过什么，不再只剩"无内容 0ms"。
 - `coverage.py`：分子要求 `chars > 0`，且与分母用同一个 `--days` 窗口；空注入单列一栏。
 
 **验证**：
 
-- 真机形态复现（payload 无 `cwd`，进程 cwd=仓库根）：`开场 4 条 14ms·cwd来源=env:CLAUDE_PROJECT_DIR`。
-- 反例（进程 cwd 指向 envhub、transcript 是本项目）：`无内容 10ms·PWD=F:/VibeCodingProject/envhub
+- 真机形态复现（payload 无 `cwd`）：`开场 4 条 14ms·cwd来源=env:CLAUDE_PROJECT_DIR`
+  （命中的是 env 这一级——进程 cwd 那一级在真机上从未被走到）。
+- 反例（`PWD=F:/VibeCodingProject/envhub`、transcript 是本项目）：`无内容 10ms·PWD=…
   与 transcript 目录不符，不采纳`——没有把别人项目的记忆注进来。
+  （拒绝来自 `PWD` 这一级；审查 N-5 修掉"校验失败即 `return`"之后，同样的输入会继续尝试
+  进程 cwd 并采纳本项目，那才是期望结果。）
 - 门禁：`ruff` 0 / `mypy --strict` 0（39 文件）/ `pytest` **359 passed**（新增 10 条）。
 - 变异测试：`_transcript_confirms` 恒真 → 拒绝用例红；去掉 `chars > 0` → 空注入用例红；
   去掉分子时间窗 → 窗口用例红。
 
-**仍未解决**：宿主在本次会话里是否真会给 `cwd`/环境变量，要重启后看 stderr 的 `cwd来源=`。
-若三级全落空，下一步是把 wrapper 的 `pwd` 显式传成 `--project` 候选。
+**已确认（2026-12-11 复核探针 stderr）**：WorkBuddy 5.11.3 给 `SessionStart` 的 payload 不带
+`cwd`，但 hook 进程的环境里有 `CLAUDE_PROJECT_DIR`——真机 5 次全是 `cwd来源=env:CLAUDE_PROJECT_DIR`。
+所以三级兜底实际靠第 2 级工作；不需要再把 wrapper 的 `pwd` 显式传成 `--project` 候选。
 
 ### 重启后复验（同日 16:48）：D-1 生效，但暴露出 D-2
 
@@ -174,31 +187,40 @@ session-start:resume   project_id=3ca3f6e1fdd8   chars=661   ids=[mem-21,mem-3,m
 > 这条通道真正有效的依据只有一条：**模型自己上下文里有没有那块文本**。原结论仍然成立
 > （当时上下文里确实没有），但"查 transcript"不能当通用判据，后面几轮我用错了好几次。
 
-## D-2：`SessionStart` 的输出格式一直是错的（同日发现，已修）
+## D-2：`SessionStart` 改走 `hookSpecificOutput`（同日；根因未证实）
 
-`summary.emit_plain` 的注释写着"宿主文档写的是 stdout 追加到会话上下文……2026-11-17 实机
-确认纯文本通道生效"。**那条依据是错的**。官方 Hooks 文档的「会话启动时注入项目上下文」示例：
+> **2026-12-11 更正（第二轮审查 M-2）**：本节原先的结论——"输出格式一直是错的""纯文本
+> stdout 被宿主忽略""`emit_plain` 的那条依据是错的"——**都不成立**。两家宿主文档都写明
+> `SessionStart` 的纯文本 stdout 会进上下文：Claude Code Hooks 参考（退出码一节：
+> *"Claude Code adds plain-text stdout as context"*；`SessionStart` 一节：*"a hook that only
+> adds context can print it without building JSON"*），以及 WorkBuddy 官方 Hook 参考指南
+> （「退出代码 0……但 UserPromptSubmit 和 SessionStart 除外，其中 stdout 会添加到上下文中」
+> 「仅将未解析为 JSON 对象的 stdout 作为纯文本兜底上下文」）。`continue` 是可选字段
+> （默认 `true`），两家的 `SessionStart` 示例都不带它——原先引用的"带 `continue` 的官方
+> 示例"并不存在。
+>
+> 当时唯一支撑"纯文本没进上下文"的证据是 16:48 那次 transcript 检查，而 D-4 已判定它不是
+> 判据。所以这次改动本身无害（JSON 是两家文档的主通道），但它**没有修好任何已证实的缺陷**：
+> 改完之后 `resume` 形态的开场块仍然没有进上下文（D-4）。真正没解决的问题见审查记录 D-9。
+
+当时的判断是 `emit_plain` 的依据错了，于是做了下面的改动；改动保留：
 
 ```python
 {"continue": True, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "..."}}
 ```
 
-`SessionStart` 与 `UserPromptSubmit` 用同一份契约，纯文本 stdout 被宿主忽略。11-17 那次
-"确认开场块进了上下文"与 C-7 的"覆盖率 100%"是同一类误判：看的是手工 wrapper 的输出，
-不是宿主真消费的结果。**这就是为什么 transcript 里 59 个会话一个都没有。**
-
-**修法**：`session_start` 的 `deliver` 从 `emit_plain` 换成 `emit(EVENT, text)`，删掉
-`emit_plain` 这个函数本身（留着就会被再捡起来用）。`emit` 补 `continue: True`。
-用例断言从"stdout 里有字"改成解析 `hookSpecificOutput.additionalContext`——
-断言落在"宿主认的结构"上，而不是"我们写了字"。
+**改动**：`session_start` 的 `deliver` 从 `emit_plain` 换成 `emit(EVENT, text)`，删掉
+`emit_plain` 这个函数本身。`emit` 补 `continue: True`（可选字段，跟示例对齐）。用例断言从
+"stdout 里有字"改成解析 `hookSpecificOutput`——`continue` / `hookEventName` /
+`additionalContext` 逐个核对（`hookEventName` 的断言是第二轮审查 M-4 补的）。
 
 **验证**：手工按宿主方式调用，输出 `continue=True / event=SessionStart / chars=661`，
 正文以 `[记忆|会话开始] 项目 agent-memeory-brain` 开头。门禁 `ruff` 0 / `mypy` 0 /
 `pytest` **359 passed**。
 
-**这条修完才算能验 C-7**：在此之前，`prompt_submit` 走 JSON（格式本来就对），但两条通道
-都只有"写日志"的证据，没有"进上下文"的证据。下一次重启后看 transcript 里是否出现
-`[记忆|会话开始]`——那是唯一不能自证的硬指标。
+**它没有解决的问题**：开场块进不进上下文。11-17 那次"确认开场块进了上下文"是手工跑
+wrapper 得到的，不是宿主真调用的结果（见 D-1）；`prompt_submit` 走的 JSON 在 17:19 被证明
+能进（D-4）；开场块在 `resume` 形态下没进，`startup` 形态没有对照过。
 
 ## D-3：开场块占着去重名额，prompt 通道整会话静默（同日发现，已修）
 
@@ -215,8 +237,8 @@ wrapper 加了临时 dump（`~/.nebula/_probe/`），拿到 17:00:52 那次真�
 两条结论：
 
 1. **payload 里没有 `cwd`** —— D-1 的三级兜底是必需的，不是保险。
-2. **宿主确实调了 hook、拿到 1138 字节合法 JSON、然后没用**。D-2 改格式没解决问题，
-   该通道在本机 5.11.3 上就是不出效果。
+2. **宿主确实调了 hook、拿到 1138 字节合法 JSON，而模型自报上下文里没有它**（`resume` 形态）。
+   D-2 改格式没解决问题；`startup` 形态当时没有观察。
 
 ### 更坏的一层：它把 prompt 通道也堵死了
 
@@ -242,7 +264,8 @@ session 落了日志；第二支的 host 两分钟窗口也命中（开场与 pr
   都必红
 - 文档 §10.7「增量去重」补这条例外，并写明**前提与回滚条件**
 
-**验证**：手工按宿主方式调用，输出 `注入 3 条 11ms`（修复前是 `跳过·已注入`）。
+**验证**：手工按宿主方式调用，输出 `注入 1 条 14ms`（修复前是 `跳过·已注入`；磁盘记录
+`perr-20261203-171125-531.txt`，库里对应 17:11:26 那一行）。
 门禁 `ruff` 0 / `mypy` 0 / `pytest` **360 passed**。
 
 ### 剩下的判断题（要等下一轮）
@@ -250,10 +273,11 @@ session 落了日志；第二支的 host 两分钟窗口也命中（开场与 pr
 prompt 通道现在能产出块了，但**宿主是否消费它**仍然未知——它今天之前没有一次真正输出过
 （全被去重挡住）。下一句话之后看本轮上下文有没有 `[记忆|本次检索]`：
 
-- 有 → 宿主认这套契约，A 档成立；`SessionStart` 单独失效，可以考虑弃用该通道
+- 有 → 宿主认这套契约，A 档成立；`SessionStart`（`resume` 形态）未进上下文，是否弃用等
+  审查记录 D-9 的对照
 - 没有 → 整个 hook 注入在这台机器上不可用，A 档假设要重估，别再改格式浪费时间
 
-## D-4：prompt 通道确认生效，`SessionStart` 确认失效（2026-12-03 17:19，收口）
+## D-4：prompt 通道确认生效，`SessionStart` 在 `resume` 形态下未进上下文（2026-12-03 17:19）
 
 ### 最干净的对照（同一轮、同一秒、同一个 session）
 
@@ -263,8 +287,15 @@ prompt 通道现在能产出块了，但**宿主是否消费它**仍然未知—
 | `你再测试一下` | 204 字符 / `[mem-23]` | **有**：`<system-reminder data-role="hook">[记忆|本次检索] …（mem-23）` |
 
 两个 wrapper 此时结构相同（stderr 落盘、只给宿主干净 stdout），差别只有事件名与内容。
-结论：**`UserPromptSubmit` 的 `hookSpecificOutput` 被消费，`SessionStart` 的不被消费**
-（本机 WorkBuddy 5.11.3）。A 档成立，且只靠 prompt 通道就能成立。
+结论（2026-12-11 按 `source` 收窄）：**`UserPromptSubmit` 的 `hookSpecificOutput` 被消费；
+`SessionStart` 的在 `resume` 形态下未被消费**（本机 WorkBuddy 5.11.3）。A 档成立，且只靠
+prompt 通道就能成立。
+
+> **2026-12-11 更正（第二轮审查 M-3）**：这次对照的 `source` 是 `resume`（探针
+> `in-20261203-171936` 与库里的行都是 `session-start:resume`），PR 里引用的另外两次对照
+> （17:00:52、17:10:37）也是。`startup` 形态没有对照过：唯一一次（17:44:57，会话
+> `93359e27`）发生在本节写完之后，首轮审查自报那一块进了上下文，第二轮审查没能复现。
+> 在补上审查记录 D-9 的对照之前，不能据此停用 `SessionStart`。
 
 ### 这次成功前动过四个变量，逐个交代
 
@@ -277,9 +308,11 @@ prompt 通道现在能产出块了，但**宿主是否消费它**仍然未知—
 
 ### 方法上的更正（重要）
 
-**transcript 不是注入是否生效的判据。** 宿主把注入作为 `system-reminder` 塞进上下文，
-不落 `*.jsonl`；prompt 通道成功那轮同样零命中。此前几轮反复"查 transcript 证明没注入"，
-方法本身就是错的——唯一可靠判据是模型上下文里有没有那段文本，而它只有模型自己能看。
+**transcript 不是注入是否生效的判据。** WorkBuddy 5.11.3 把注入作为 `system-reminder`
+塞进上下文，不落 `*.jsonl`（实测 60 个 transcript 无一例外）；prompt 通道成功那轮同样零
+命中。此前几轮反复"查 transcript 证明没注入"，方法本身就是错的——唯一可靠判据是模型
+上下文里有没有那段文本，而它只有模型自己能看。注意这是宿主行为：Claude Code 会把注入
+文本存进 transcript，这条不能跨宿主套用。
 
 这条要写进 C-7 的验收方式：**验收由模型自报，脚本只统计 `chars > 0` 的行数**，两者
 对不上时以模型自报为准。
@@ -289,9 +322,35 @@ prompt 通道现在能产出块了，但**宿主是否消费它**仍然未知—
 - C-7 可以开始攒数据了：此前 `chars > 0` 的真实注入是 **0 次**，现在是 1 次（后续继续）
 - `feedback` 仍为 0——注入块自带 id 是它唯一的自然触发点，用起来才有数据
 - `SessionStart` 建议先**保留但不指望**（它仍在落日志、仍占 661 字符/轮的成本，
-  但已不参与去重）。若一周后仍无效，按"失败通道"处理：停用 hook，省掉这次无用调用
+  但已不参与去重）。是否停用取决于审查记录 D-9 的对照结果，不按"一周后"计时——
+  2026-12-03 17:57 之后没有任何新的 hook 调用，这一周零观察
 - wrapper 的临时诊断（`~/.nebula/_probe/` dump、stderr 落盘）**暂不还原**：它是当前
   能工作的状态，改动会重新引入变量。原始版本在 `*.bak-20261203`
+
+## 审查记录（PR #15，独立会话执行，2026-12-03 首轮 / 2026-12-11 第二轮）
+
+原始报告 `.reviews/CODE-REVIEW-PR15-2026-12-03.md`、`.reviews/CODE-REVIEW-PR15-2026-12-11.md`
+（过程稿，不入库）。首轮结论「打回修改」，7 条发现到第二轮时一条都没修；第二轮结论
+「修复后通过」。第二轮纠正了首轮的两处事实：「17:44 那次靠第 3 级（进程 cwd）才拿到项目」
+——探针 stderr 是 `cwd来源=env:CLAUDE_PROJECT_DIR`；「常量改一边没有断言会红」——只改
+生产者 2 条红、只改消费者 3 条红。逐条证据如下。**下表的验证是修复会话的自测，不是独立
+复审**；独立复核只看 M-1 到 M-4。
+
+| 编号 | 级别 | 问题 | 处理 | 验证证据 |
+|---|---|---|---|---|
+| **M-1** | Major | `_transcript_confirms` 在严格相等不成立时按"项目名是否为目录名子串"采纳：`service` 被采纳成 `service-admin` 会话的项目、`api` 命中 `capital-tracker`，方向是注错 | 改为读 transcript 头部宿主记录的会话 `cwd`，与候选解析出同一 `project_id` 才通过；读不到时只认目录名严格相等 | `test_sibling_project_name_is_not_adopted`、`test_short_name_inside_another_folder_is_not_adopted`、`test_unreadable_transcript_does_not_resort_to_substring`；变异：加回子串 1 红、不读 `cwd` 2 红。真实数据：60 个 transcript 中 59 个头部可读到 `cwd`，读取中位 0.15ms |
+| **M-2** | Major | D-2 的根因结论（「纯文本 stdout 被宿主忽略」「那条依据是错的」）与两家官方文档相反；唯一证据是已被 D-4 作废的 transcript 检查 | JSON 输出保留；`summary.emit` 注释与 D-2 一节按事实改写 | 两家文档原文见 D-2 的更正；该结论只剩更正块与本表里作为被否定的话出现，代码注释与设计文档中为 0 处 |
+| **M-3** | Major | 「`SessionStart` 确认失效」写进设计文档，证据只覆盖 `resume`；据此写了「一周后停用」 | 设计文档 §10.7 与 D-4 一节按 `source` 收窄；「停用」改为取决于 D-9 的对照 | 三次探针 `in-20261203-170052` / `-171037` / `-171936` 的 `source` 均为 `resume` |
+| **M-4** | Major | 把两个入口的项目解析退回"只认 `payload.cwd`"（即撤掉 D-1）后全量 360 条全绿；删 env 级校验全绿；`SessionStart` 用错 `hookEventName` 全绿 | 补 17 条入口级与单元用例；`_context()` 断言三个字段 | 变异复验：接线退回 → `prompt_submit` 1 红、`session_start` 3 红；删 env 级校验 8 红；用错事件名 6 红 |
+| N-1 | Minor | 覆盖率脚本看不见任何开场行，`chars=0` 的连"空注入"栏都不进 | 加 `_openings`；表格加 `opening` 列，合计后单列开场注入与空开场 | `test_session_start_rows_are_reported_separately`、`test_empty_session_start_rows_are_visible`；真实库副本 `--days 8`：7 行开场注入、2 行空开场 |
+| N-2 | Minor | 行类型靠 `query` 前缀区分，用户原话以 `session-start:` 开头时这一轮被当成开场行 | 记 D-8（要加列，L 级，本批不改） | — |
+| N-3 | Minor | `CWD_ENV_KEYS` 漏了 WorkBuddy 文档明示的 `CODEBUDDY_PROJECT_DIR` | 加入元组首位 | `test_codebuddy_project_dir_is_consulted`；变异：去掉 1 红 |
+| N-4 | Minor | D-3 无差别排除开场行；宿主若消费了开场块则首轮重复一次 | 维持现状（方向安全），等 D-9 对照后收窄到确认无效的形态 | 库里 17:44:57 同会话的两行都含 `mem-21` |
+| N-5 | Minor | env 级校验失败即 `return`，一个 stale 环境变量让三级兜底退化成零级 | 只否决该候选并继续；`note` 列出被否决的候选 | `test_env_candidate_rejected_by_transcript_falls_through_to_process_cwd`、`test_every_rejected_candidate_is_named_in_the_note`；变异：改回 `return` 3 红 |
+| N-6 | Minor | 注释里以「59 个 transcript 零命中」作为 D-3 的证据（D-4 已判定该判据无效）；D-3 之后两处「会被去重集记成已注入」的理由失效 | 7 处证据改为模型自报；两处旧理由改写 | 全仓只剩「重启后复验」一段还提到 59 个 transcript，后面紧跟着 17:20 的更正 |
+| n-1 | Nit | 生产者自己拼 `session-start`，与 `common` 的常量分叉 | `session_start` 改用 `SESSION_START_PREFIX` | 变异：改常量 5 红 |
+| n-2 | Nit | `common.py`「从来注入过内容」语义相反 | 改为「从未注入过内容」 | — |
+| n-3 | Nit | 「注入 3 条 11ms」「3 次真实调用」与磁盘证据不符 | 改为实测值 | `perr-20261203-171125-531.txt`、`injection_log` |
 
 ## 审查记录（P1.5c，独立会话执行，2026-11-17）
 

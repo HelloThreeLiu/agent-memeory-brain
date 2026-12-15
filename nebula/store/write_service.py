@@ -1197,6 +1197,8 @@ class WriteService:
                 """,
                 (draft.valid_from, draft.created_at, draft.id, old.id),
             )
+            # 历史版本只经 expand / 时间视图访问，不该继续占用召回索引
+            self._drop_index(old.id)
             self._link(draft.id, old.id, "supersedes")
             superseded = (old.id,)
             # 旧条退场可能让本槽位那条 open 仲裁失去一侧 → 顺手落终态，
@@ -1369,10 +1371,12 @@ class WriteService:
                 draft.digest,
             ),
         )
-        self._conn.execute(
-            "INSERT INTO memories_fts (memory_id, content_2gram) VALUES (?, ?)",
-            (draft.id, index_text(draft.content)),
-        )
+        # 补录历史（supersede_new）一出生就退出当前区间，不进召回索引
+        if valid_to is None and superseded_by is None:
+            self._conn.execute(
+                "INSERT INTO memories_fts (memory_id, content_2gram) VALUES (?, ?)",
+                (draft.id, index_text(draft.content)),
+            )
 
     def _link(self, src: str, dst: str, link_type: str) -> None:
         self._conn.execute(
@@ -1498,6 +1502,7 @@ class WriteService:
             """,
             (boundary, stamp, str(winner["id"]), loser_id),
         )
+        self._drop_index(loser_id)
         self._link(str(winner["id"]), loser_id, "supersedes")
         if refuted and str(loser["status"]) != "deleted":
             self._conn.execute(
@@ -1508,7 +1513,6 @@ class WriteService:
                 """,
                 (stamp, loser_id),
             )
-            self._conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (loser_id,))
         self._log_event(
             int(loser["seq"]),
             stamp,

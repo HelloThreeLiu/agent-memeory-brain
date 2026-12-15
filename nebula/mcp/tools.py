@@ -19,9 +19,10 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
+from nebula.core.timeutil import now_utc
 from nebula.core.viewer import Viewer
 from nebula.recall.detail import expand
-from nebula.recall.search import recall
+from nebula.recall.search import recall, record_hits
 from nebula.store.write_service import FEEDBACK_KINDS, WriteService
 
 #: 工具返回给模型的注入块上限（字符）。recall 的 limit 之外再加一道硬闸：
@@ -49,6 +50,8 @@ class ToolContext:
     #: ``project_id`` 是"非 git 目录的路径 hash"（§10.4 loose）。这种 id 换路径就失效，
     #: 拿它当作用域边界会让记忆绑在一个假项目上，所以读过滤与写入默认都退回 global。
     project_is_loose: bool = False
+    #: 用户决策（role=user）的授权由宿主启动参数决定，不接受模型在工具参数里自报。
+    allow_user_role: bool = False
 
     @property
     def effective_project_id(self) -> str | None:
@@ -143,6 +146,11 @@ def _remember(arguments: dict[str, Any], ctx: ToolContext) -> str:
         "observation",
     )
     role = _enum(arguments, "role", ("user", "agent"), "agent")
+    if role == "user" and not ctx.allow_user_role:
+        raise ValueError(
+            "当前 MCP 未授予 user 角色：默认只能写 agent 记忆。"
+            "用户决策请由用户在 CLI 固化，或在启动 MCP 时显式加 --allow-user-role"
+        )
     kind = _enum(
         arguments,
         "kind",
@@ -156,15 +164,20 @@ def _remember(arguments: dict[str, Any], ctx: ToolContext) -> str:
         "project" if ctx.effective_project_id else "global",
     )
     project_id = _optional_string(arguments, "project_id")
+    if project_id is not None and project_id != ctx.effective_project_id:
+        raise ValueError(
+            "project_id 只能等于当前上下文解析出的项目，不能跨项目写入；"
+            "需要指定项目请在启动 MCP 时传 --project"
+        )
 
     if scope == "global":
         project_id = None
     elif scope == "project":
-        project_id = project_id or ctx.effective_project_id
+        project_id = ctx.effective_project_id
         if project_id is None:
             raise ValueError(
                 "scope=project 需要项目上下文：当前目录不是 git 仓库（或解析不出项目），"
-                "请显式传 project_id 或改用 scope=global"
+                "请在启动 MCP 时传 --project 或改用 scope=global"
             )
 
     # 有证据的进 L4（事实层），没证据的进 L3（情节层）。INV4 要求 semantic 必须带
@@ -215,28 +228,44 @@ def _recall(arguments: dict[str, Any], ctx: ToolContext) -> str:
         project_id=ctx.effective_project_id,
         viewer_session=ctx.session_id,
         viewer_host=ctx.host,
-        record=True,
+        record=False,
     )
     lines = list(result.lines())
     text = "\n".join(lines)
     if len(text) > MAX_INJECT_CHARS:
-        text = text[:MAX_INJECT_CHARS] + "\n…（已截断，需要细节用 expand）"
+        suffix = "\n…（已截断，需要细节用 expand）"
+        text = text[: MAX_INJECT_CHARS - len(suffix)] + suffix
 
-    WriteService(ctx.conn).log_injection(
-        query=query,
-        memory_ids=[hit.id for hit in result.hits],
-        chars=len(text),
-        top_k=limit,
-        host=ctx.host,
-        session_id=ctx.session_id,
-        project_id=ctx.effective_project_id,
-        degraded_level=1 if result.degraded else 0,
-        elapsed_ms=result.elapsed_ms,
-    )
+    # 只记**完整进入返回文本**的条目：截断出去的那几条没有给到模型，
+    # 记账与日志都算上它们会污染 recall_count / last_recalled（与 hook 同口径）。
+    delivered = tuple(hit for hit in result.hits if hit.format_line() in text)
+    moment = now_utc()
+    service = WriteService(ctx.conn)
+    with service.transaction():
+        if delivered:
+            record_hits(
+                ctx.conn,
+                delivered,
+                host=ctx.host,
+                session_id=ctx.session_id,
+                now=moment,
+            )
+        service.log_injection(
+            query=query,
+            memory_ids=[hit.id for hit in delivered],
+            chars=len(text),
+            top_k=limit,
+            host=ctx.host,
+            session_id=ctx.session_id,
+            project_id=ctx.effective_project_id,
+            degraded_level=1 if result.degraded else 0,
+            elapsed_ms=result.elapsed_ms,
+            now=moment,
+        )
 
     if not result.hits:
         return "没有命中。不要编造记忆内容；换个说法再试一次，或直接说没查到。"
-    return f"{text}\n\n（{len(result.hits)} 条，{result.elapsed_ms:.0f}ms）"
+    return f"{text}\n\n（{len(delivered)} 条，{result.elapsed_ms:.0f}ms）"
 
 
 def _expand(arguments: dict[str, Any], ctx: ToolContext) -> str:
@@ -321,7 +350,8 @@ TOOLS: tuple[ToolSpec, ...] = (
                     "type": "string",
                     "enum": ["user", "agent"],
                     "description": (
-                        "谁说的：用户本人 = user（只有 user 能写 decision），你转述 = agent"
+                        "谁说的：默认 agent；user 需宿主以 --allow-user-role 启动，"
+                        "不能靠工具参数自行提权"
                     ),
                 },
                 "fact_key": {
@@ -339,7 +369,10 @@ TOOLS: tuple[ToolSpec, ...] = (
                         "host=只对本宿主（需服务以 --host 启动）"
                     ),
                 },
-                "project_id": {"type": "string", "description": "默认用当前目录解析出的项目"},
+                "project_id": {
+                    "type": "string",
+                    "description": "只允许等于当前上下文解析出的项目；默认不要填写",
+                },
                 "importance": {"type": "number", "minimum": 0, "maximum": 1},
                 "evidence": {
                     "type": "array",
@@ -395,7 +428,7 @@ TOOLS: tuple[ToolSpec, ...] = (
         description=(
             "纠正一条记忆：useful / useless / wrong。"
             "什么时候调：用户说“这条记错了/没用”，或你按记忆行动后发现它已经过时。"
-            "不要自己改写正文——用这个工具留下纠正痕迹，系统据此降低注入。"
+            "不要自己改写正文——用这个工具留下纠正痕迹（当前只落库，阈值校准前不会自动降权）。"
         ),
         schema={
             "type": "object",

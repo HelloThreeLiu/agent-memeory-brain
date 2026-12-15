@@ -122,6 +122,28 @@
 **本批明确不做**：`Stop` 自动写入（§10.7 非目标 1）、`PostCompact` 清去重集（已知限制 2）、
 private 分区注入（已知限制 1）、会话累计预算的 12k 降级阶梯（等真实用量）。
 
+## 本轮：P1.5d 复查修复（2026-12-14）
+
+> 来源：对 main 的独立复查。F-1..F-6 本轮修；F-7/F-8 需要策略或独立迭代，登记备查。
+
+| ID | 类型 | 级别 | 事项 | 验收标准 | 状态 |
+|---|---|---|---|---|---|
+| F-1 | fix(recall) | M | FTS 候选先 LIMIT 后过滤：同一 `fact_key` 更新 >100 次或别的项目/私有分区 >100 条时，当前可见条目被挤出候选，召回返回 0 条 | FTS 查询在 LIMIT 前应用状态/有效区间/分区谓词；被取代条与 `supersede_new` 条退出 FTS；回归覆盖 120 条历史与跨项目 | done |
+| F-2 | fix(mcp) | M | `recall` 截断后仍按全量 hits 记 `recall_count`/`injection_log`，`chars` 可超过 4000 | `record=False`、按实际返回的 hits 记账、记账与日志同一事务；回归用例 | done |
+| F-3 | fix(mcp) | M | `remember` 接受模型自报 `role=user` 与任意 `project_id`，绕过 INV6 与项目边界 | 默认拒绝 user；`--allow-user-role` 由宿主显式授权；`project_id` 必须等于启动上下文 | done |
+| F-4 | docs(mcp) | S | `feedback` 描述承诺"降低注入"但当前只落库 | 描述与行为一致；保留策略另记 F-7 | done |
+| F-5 | test(ci) | M | Windows 默认环境的临时路径与编码问题让测试不可移植，CI 只跑 Ubuntu | 测试夹具使用短临时目录、subprocess 显式 UTF-8；CI 增加 Windows 3.11/3.13 门禁 | done |
+| F-6 | docs | S | README 状态仍停在 P1.5a 且称"还没有接真实宿主" | README 与设计文档同步当前状态、角色边界与未落地范围 | done |
+| F-7 | chore(logs) | M | `injection_log` / `events` 无保留策略，长期增长 | 定下保留/归档规则（events 仍 append-only），再实现清理入口 | backlog |
+| F-8 | roadmap | L | L1 内核块、L3 episode 管道、daemon、星图等产品边界 | 按路线图分期落地；本轮只登记，不在 F 批实现 | backlog |
+
+**实测（2026-12-14，本机 Python 3.14.2 / Windows 11）**
+
+- 门禁：`ruff` 0 / `mypy --strict` 0（39 文件）/ `pytest` **385 passed**（默认 Windows 环境，未设置 `PYTHONUTF8`）。
+- F-1 复现（修复前）：同一 `fact_key` 更新 150 次后当前条 `mem-150` 存在，查询返回 0 hits；跨项目 150 条同词记录也会挤掉本项目命中。修复后两用例均恢复 1 hit，且 `memories_fts` 只保留当前条。
+- F-2 复现（修复前）：5 条 1200+ 字记忆召回输出被截断，`injection_log` 仍记 5 条且 5 条 `recall_count` 全 +1；修复后日志只记实际出现的 id，未出现的条目计数保持 0。
+- F-3：默认配置下 `role=user` 与异项目 `project_id` 均在写库前报错；`--allow-user-role` 显式授权后 user decision 可写入。
+
 ## D-1：开场通道其实一次都没通（2026-12-03 复核发现，已修）
 
 **怎么发现的**：查项目进度时直接读库，而不是看文档里的"覆盖率 100%"。
@@ -411,9 +433,9 @@ prompt 通道就能成立。
 
 **审查观察项**（不阻塞，登记备查）
 
-1. `injection_log` / `feedback` 无保留策略——等 b 段数据量出来再定清理规则。
+1. `injection_log` / `feedback` 无保留策略——等 b 段数据量出来再定清理规则（2026-12-14 仍开放，见 F-7）。
 2. `_latest_injection` 不按 host/session 过滤，反馈可能挂到别的 session 的注入上——只影响指标归因，报告口径注意。
-3. 模型自报 `role="user"` 即可写 decision（INV6 靠工具描述约束，代码不拦）——B 档接受，P4 多 agent 接入前重估。
+3. 模型自报 `role="user"` 即可写 decision（INV6 靠工具描述约束，代码不拦）——B 档接受，P4 多 agent 接入前重估。**2026-12-14 已收口（F-3）**：MCP 默认只授予 agent，`role=user` 需宿主启动参数 `--allow-user-role`；`project_id` 也必须等于当前上下文。
 4. `nebula.mcp` 从 spawn 时 cwd 推断项目——宿主以 home 为 cwd 启动时 git 项目会被判 loose；C-1 修复后读侧安全，写侧本来就退 global。
 
 **修复后复验（2026-11-12）**：`ruff` 0 / `mypy --strict` 0（29 文件）/ `pytest` **262 passed** / `python -m build` 出 `0.0.3` wheel。新增 35 条用例（30 格一致性参数化 + C-1 反例 + M-1 正例 + m-2/m-3 断言）。

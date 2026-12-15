@@ -22,7 +22,7 @@ import pytest
 
 from nebula.mcp.protocol import INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR, Request
 from nebula.mcp.server import Server
-from nebula.mcp.tools import ToolContext
+from nebula.mcp.tools import MAX_INJECT_CHARS, ToolContext
 from nebula.store.db import connect, migrate
 from nebula.store.write_service import WriteService
 
@@ -76,6 +76,8 @@ def test_tools_list_exposes_exactly_four(server: Server) -> None:
     for tool in tools:
         assert tool["inputSchema"]["type"] == "object"
         assert tool["description"].strip()
+    feedback = next(tool for tool in tools if tool["name"] == "feedback")
+    assert "不会自动降权" in feedback["description"]
 
 
 def test_missing_required_argument_is_tool_error(server: Server) -> None:
@@ -123,6 +125,44 @@ def test_recall_writes_an_injection_row(server: Server, conn: sqlite3.Connection
     assert rows[1]["chars"] > 0
     assert rows[1]["host"] == "test-host"
     assert rows[1]["project_id"] == "p-1"
+
+
+def test_recall_counts_only_the_delivered_part_when_truncated(
+    server: Server, conn: sqlite3.Connection
+) -> None:
+    """截断后记账/日志必须与模型实际看到的条数一致（review 2026-12-14）。"""
+    for index in range(5):
+        WriteService(conn).remember(
+            f"部署命令 build 说明 {index} " + "x" * 1200,
+            scope="project",
+            project_id="p-1",
+            evidence=("ep-1",),
+        )
+
+    response = _call(
+        server,
+        12,
+        "tools/call",
+        {"name": "recall", "arguments": {"query": "部署命令 build", "limit": 5}},
+    )
+    returned = response["result"]["content"][0]["text"]
+    body = returned.split("\n\n（")[0]
+    assert "已截断" in body
+
+    row = conn.execute(
+        "SELECT memory_ids, chars FROM injection_log ORDER BY ts DESC LIMIT 1"
+    ).fetchone()
+    logged = json.loads(row["memory_ids"])
+    assert 0 < len(logged) < 5
+    assert row["chars"] <= MAX_INJECT_CHARS
+    assert all(f"（{memory_id}）" in body for memory_id in logged)
+
+    counts = {
+        str(item["id"]): int(item["recall_count"])
+        for item in conn.execute("SELECT id, recall_count FROM memories").fetchall()
+    }
+    for memory_id, count in counts.items():
+        assert count == (1 if memory_id in logged else 0)
 
 
 def test_feedback_links_the_latest_injection(server: Server, conn: sqlite3.Connection) -> None:
@@ -192,6 +232,75 @@ def test_loose_project_defaults_to_global_scope(conn: sqlite3.Connection) -> Non
         {"name": "remember", "arguments": {"content": "硬要分项目", "scope": "project"}},
     )
     assert rejected["result"]["isError"] is True
+
+
+def test_remember_rejects_self_asserted_user_role(conn: sqlite3.Connection) -> None:
+    """INV6 不能靠模型在参数里自报 role=user 来绕过（review 2026-12-14）。"""
+    server = Server(ToolContext(conn=conn, host="h", project_id="p-1"))
+    response = _call(
+        server,
+        62,
+        "tools/call",
+        {
+            "name": "remember",
+            "arguments": {
+                "content": "用户决定统一用 PUT",
+                "assertion_type": "decision",
+                "role": "user",
+            },
+        },
+    )
+    assert response["result"]["isError"] is True
+    assert "user" in response["result"]["content"][0]["text"]
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+
+
+def test_remember_allows_user_role_only_when_host_enables_it(
+    conn: sqlite3.Connection,
+) -> None:
+    server = Server(
+        ToolContext(conn=conn, host="h", project_id="p-1", allow_user_role=True)
+    )
+    response = _call(
+        server,
+        63,
+        "tools/call",
+        {
+            "name": "remember",
+            "arguments": {
+                "content": "用户决定统一用 PUT",
+                "assertion_type": "decision",
+                "role": "user",
+            },
+        },
+    )
+    assert "已写入" in response["result"]["content"][0]["text"]
+    row = conn.execute(
+        "SELECT assertion_type, asserted_by FROM memories WHERE id = 'mem-1'"
+    ).fetchone()
+    assert row["assertion_type"] == "decision"
+    assert '"role": "user"' in row["asserted_by"]
+
+
+def test_remember_rejects_a_project_id_outside_the_context(
+    conn: sqlite3.Connection,
+) -> None:
+    server = Server(ToolContext(conn=conn, host="h", project_id="p-1"))
+    response = _call(
+        server,
+        64,
+        "tools/call",
+        {
+            "name": "remember",
+            "arguments": {
+                "content": "写到另一个项目",
+                "scope": "project",
+                "project_id": "p-2",
+            },
+        },
+    )
+    assert response["result"]["isError"] is True
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
 
 
 def test_private_memory_is_not_expandable_by_another_session(

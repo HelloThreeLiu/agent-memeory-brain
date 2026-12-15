@@ -42,7 +42,8 @@ def render_block(*, auto_injection: bool = False) -> str:
             "会把相关记忆直接注入上下文，会话开场还有一块项目核心，不需要你自己检索。规则：",
             "",
             "1. 定下结论、被纠正、学到可复用的东西时调 `remember`；用户本人明确下的结论用"
-            ' `assertion_type="decision"`。',
+            ' `assertion_type="decision"`（MCP 默认只能写 agent，需宿主加'
+            " `--allow-user-role` 或由用户在 CLI 固化）。",
             "2. 注入内容里带 `|未验证` 的是推测，不能当事实用。",
             '3. 某条记错了调 `feedback(id, kind="wrong")`，不要自己改写正文。',
             "4. 没看到相关记忆就照实说没查到，不要编造；要看单条来历用 `expand <id>`。",
@@ -53,7 +54,8 @@ def render_block(*, auto_injection: bool = False) -> str:
             "",
             "1. 会话开始或接到新任务时，先调 `recall`：查询用当前任务的原话，不要改写。",
             "2. 定下结论、被纠正、学到可复用的东西时调 `remember`；用户本人明确下的结论用"
-            ' `assertion_type="decision"`。',
+            ' `assertion_type="decision"`（MCP 默认只能写 agent，需宿主加'
+            " `--allow-user-role` 或由用户在 CLI 固化）。",
             "3. 召回结果里带 `|未验证` 的是推测，不能当事实用。",
             '4. 某条记错了调 `feedback(id, kind="wrong")`，不要自己改写正文。',
             "5. 没召回到就不要编造记忆内容，直接说没查到。",

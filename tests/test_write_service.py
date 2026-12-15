@@ -139,6 +139,19 @@ def test_supersede_sets_valid_to_and_keeps_row(
         (new.id, old.id),
     ).fetchone()
     assert link is not None
+    # 被取代的旧版不再占召回索引，当前条仍可被 FTS 搜到
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?", (old.id,)
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?", (new.id,)
+        ).fetchone()[0]
+        == 1
+    )
 
 
 def test_backfilled_history_does_not_override_current(
@@ -170,6 +183,19 @@ def test_backfilled_history_does_not_override_current(
     ).fetchone()
     assert old_row["valid_to"] is not None
     assert old_row["superseded_by"] == current.id
+    # 补录历史一出生就不在当前区间，不该进召回索引
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?", (current.id,)
+        ).fetchone()[0]
+        == 1
+    )
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM memories_fts WHERE memory_id = ?", (backfilled.id,)
+        ).fetchone()[0]
+        == 0
+    )
 
 
 def test_observation_challenging_decision_opens_arbitration(
@@ -448,6 +474,7 @@ def test_two_processes_write_two_hundred_rows_without_holes(tmp_path: Path) -> N
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         for tag in ("a", "b")
     ]

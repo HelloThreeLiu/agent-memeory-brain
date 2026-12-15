@@ -42,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get(PROJECT_ENV),
         help="项目 id；不给则从当前目录解析（git remote 优先）",
     )
+    parser.add_argument(
+        "--allow-user-role",
+        action="store_true",
+        help="允许 remember 工具写 role=user（用户决策）。默认关闭：模型不能自行提权。",
+    )
     return parser
 
 
@@ -56,6 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             session_id=args.session,
             project_id=args.project or ref.project_id,
             project_is_loose=ref.is_loose and not args.project,
+            allow_user_role=args.allow_user_role,
         )
         run(ctx)
     finally:

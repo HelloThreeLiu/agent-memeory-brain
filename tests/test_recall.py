@@ -264,3 +264,40 @@ def test_private_rows_are_filtered_in_the_pool(
     assert recall(conn, "本地调试端口").hits == ()
     visible = recall(conn, "本地调试端口", viewer_session="s-1")
     assert len(visible.hits) == 1
+
+
+def test_superseded_history_does_not_crowd_out_the_current_version(
+    conn: sqlite3.Connection, write: Callable[..., WriteResult]
+) -> None:
+    """失效版本不进 FTS，也不能占满候选名额（2026-12-14 复查）。
+
+    旧实现只管 archived/deleted 的 FTS，``supersede_old`` 只写 ``valid_to``；
+    同一个 fact_key 更新超过候选上限（100）后，FTS 的 top-100 全是被取代的旧版，
+    当前条在过滤阶段被丢掉，召回直接返回 0 条。
+    """
+    current: WriteResult | None = None
+    for index in range(120):
+        current = write(
+            f"存储后端选择 Postgres 方案 v{index:03d}",
+            assertion_type="decision",
+            role="user",
+            fact_key="scale.db",
+            now=BASE + timedelta(minutes=2 * index),
+        )
+    assert current is not None
+    assert conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()[0] == 1
+
+    result = recall(conn, "存储后端 Postgres", 5, record=False)
+    assert [hit.id for hit in result.hits] == [current.id]
+
+
+def test_other_projects_do_not_crowd_out_the_visible_pool(
+    conn: sqlite3.Connection, write: Callable[..., WriteResult]
+) -> None:
+    """分区过滤同样必须先于 FTS LIMIT：别的项目 120 条同词记录不能挤掉本项目那条。"""
+    for _ in range(120):
+        write("接口统一使用 POST 方法", scope="project", project_id="other-project")
+    mine = write("接口统一使用 POST 方法", scope="project", project_id="my-project")
+
+    result = recall(conn, "接口统一使用 POST 方法", 5, project_id="my-project", record=False)
+    assert [hit.id for hit in result.hits] == [mine.id]

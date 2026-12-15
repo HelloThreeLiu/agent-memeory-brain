@@ -278,6 +278,7 @@ def test_resolve_left_retires_the_challenger(
     assert arb["status"] == "resolved"
     assert arb["resolution"] == "left"
     assert arb["resolved_by"] == "user"
+    assert fts_rows(conn, challenger.id) == 0
 
 
 def test_resolve_right_truncates_at_the_winner_start(
@@ -309,6 +310,7 @@ def test_resolve_right_truncates_at_the_winner_start(
     assert parse_ts(loser["valid_to"]) >= parse_ts(loser["valid_from"])
     # 输家是 decision，不是 claim，所以只退场不归档
     assert loser["status"] == "active"
+    assert fts_rows(conn, keeper.id) == 0
 
 
 def test_resolve_refutes_a_losing_claim(conn: sqlite3.Connection, service: WriteService) -> None:
@@ -509,4 +511,3 @@ def test_purge_skips_rows_restored_after_the_scan(
     assert row["deleted_at"] is None
     assert fts_rows(conn, target.id) == 1, "复原后的条目必须重新可搜"
     assert conn.execute("SELECT COUNT(*) FROM memory_links").fetchone()[0] == 1
-

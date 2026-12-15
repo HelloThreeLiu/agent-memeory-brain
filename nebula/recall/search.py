@@ -123,15 +123,20 @@ def recall(
 
     candidate_limit = max(limit * CANDIDATE_FACTOR, MIN_CANDIDATES)
     match_expression = " OR ".join(f'"{token}"' for token in tokens)
+    # 候选池条件必须在 LIMIT 之前生效：**先取 100 条再过滤**会让别的项目/私有
+    # 分区以及已失效的旧版本占满名额，当前可见的记忆反而一条都召不回来。
+    pool_conditions, pool_params = _pool_conditions(
+        stamp=stamp, scope=scope, viewer=viewer
+    )
+    fts_sql = (
+        "SELECT memories.id AS memory_id, bm25(memories_fts) AS rank, "
+        "memories_fts.content_2gram AS content_2gram "
+        "FROM memories_fts JOIN memories ON memories.id = memories_fts.memory_id "
+        "WHERE memories_fts MATCH ? AND " + " AND ".join(pool_conditions) + " "
+        "ORDER BY rank LIMIT ?"
+    )
     fts_rows = conn.execute(
-        """
-        SELECT memory_id, bm25(memories_fts) AS rank, content_2gram
-        FROM memories_fts
-        WHERE memories_fts MATCH ?
-        ORDER BY rank
-        LIMIT ?
-        """,
-        (match_expression, candidate_limit),
+        fts_sql, (match_expression, *pool_params, candidate_limit)
     ).fetchall()
     if not fts_rows:
         return RecallResult(query=query, hits=(), candidate_count=0, elapsed_ms=_ms(started))
@@ -286,6 +291,28 @@ def _fetch_pool(
     这是有意的失败方向，分叉本身由一致性用例抓。
     """
     placeholders = ",".join("?" for _ in ids)
+    conditions, params = _pool_conditions(stamp=stamp, scope=scope, viewer=viewer)
+
+    conditions.append(f"id IN ({placeholders})")
+    params.extend(ids)
+
+    sql = (
+        "SELECT id, content, assertion_type, asserted_by, fact_key, layer, importance, "
+        "weight, confidence, pinned, seq, scope, project_id, session_id, host, visibility "
+        "FROM memories WHERE " + " AND ".join(conditions)
+    )
+    rows: list[sqlite3.Row] = conn.execute(sql, params).fetchall()
+    return [row for row in rows if deny_reason(row, viewer) is None]
+
+
+def _pool_conditions(
+    *, stamp: str, scope: str | None, viewer: Viewer
+) -> tuple[list[str], list[object]]:
+    """候选池的公共 WHERE 片段（FTS 预筛与最终取行必须同口径）。
+
+    状态、有效区间、分区、scope 收窄都在这里生成。FTS 查询与 :func:`_fetch_pool`
+    共用它，避免一边改了另一边没改导致"过滤前先截断"的口子回来。
+    """
     conditions = [
         "status IN ('active', 'dormant')",
         "(valid_from IS NULL OR valid_from <= ?)",
@@ -306,16 +333,7 @@ def _fetch_pool(
         conditions.append("scope = ?")
         params.append(scope)
 
-    conditions.append(f"id IN ({placeholders})")
-    params.extend(ids)
-
-    sql = (
-        "SELECT id, content, assertion_type, asserted_by, fact_key, layer, importance, "
-        "weight, confidence, pinned, seq, scope, project_id, session_id, host, visibility "
-        "FROM memories WHERE " + " AND ".join(conditions)
-    )
-    rows: list[sqlite3.Row] = conn.execute(sql, params).fetchall()
-    return [row for row in rows if deny_reason(row, viewer) is None]
+    return conditions, params
 
 
 def _open_pairs(conn: sqlite3.Connection, ids: tuple[str, ...]) -> set[frozenset[str]]:

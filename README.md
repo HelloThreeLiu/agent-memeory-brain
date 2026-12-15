@@ -2,7 +2,7 @@
 
 > 给 AI 助手一套**能追溯、能回滚、能看见**的记忆。本地优先，零模型也能跑。
 
-**状态：P1.5a 接入面可用（v0.0.3）。** 设计文档经过三轮独立评审，25 条意见全部处理。P0 落地了 schema、不变量断言、中文两因子召回与 CLI；P1 补上衰减/休眠/归档/回收站、`explain` / `expand` / `forget` / `restore` / `pin` / `sleep`，以及仲裁终态；P1.5a 补上 MCP 接口层（`remember` / `recall` / `expand` / `feedback` 四工具）、注入日志与反馈表、读路径可见性口径、`project_id` 解析与指令文件指针块。**还没有接真实宿主**——连续用 5 天攒日志是 P1.5b。
+**状态：P1.5c A 档自动召回已接入（v0.0.3）。** 设计文档经过三轮独立评审，25 条意见全部处理。P0/P1/P1.5a 已落地 schema、不变量断言、中文两因子召回、CLI、衰减/休眠/归档/回收站、仲裁终态、MCP 四工具与读路径可见性。P1.5b/c 已接入 WorkBuddy 并跑通 `UserPromptSubmit` 自动召回与覆盖率统计；`SessionStart` 的 `resume` 形态仍待 D-9 对照，C-7 实机数据仍在累积。**尚未落地**：L1 内核层与 L3 episode 管道、daemon、星图。未决项见 [`docs/BACKLOG.md`](docs/BACKLOG.md)。
 
 ---
 
@@ -125,9 +125,9 @@ python -m nebula pointer install --file ./CLAUDE.md   # 换成你的宿主读的
 }
 ```
 
-Windows 上 `python` 常常不在宿主进程的 PATH 里，用解释器绝对路径最稳。可选参数：`--session`（私有分区身份）、`--project`（不给则从当前目录解析）、`--db`。
+Windows 上 `python` 常常不在宿主进程的 PATH 里，用解释器绝对路径最稳。可选参数：`--session`（私有分区身份）、`--project`（不给则从当前目录解析）、`--db`、`--allow-user-role`（显式允许 `remember` 写 `role=user` 的决策；默认关闭）。
 
-四个工具的分工：`remember` 写、`recall` 召回（每次落一条注入日志）、`expand` 查来历、`feedback` 纠正（`useful`/`useless`/`wrong`）。B 档没有 hook，模型会不会主动调取决于指令块，所以工具描述里写的是"什么时候该调"。
+四个工具的分工：`remember` 写、`recall` 召回（每次落一条注入日志，只记实际返回的命中）、`expand` 查来历、`feedback` 纠正（`useful`/`useless`/`wrong`；当前只落库，阈值校准前不会自动降权）。`remember` 默认只能以 agent 身份写入：`role=user` 需要宿主启动时显式加 `--allow-user-role`，工具参数不能自行提权；`project_id` 也只能等于启动时解析出的项目。B 档没有 hook，模型会不会主动调取决于指令块，所以工具描述里写的是"什么时候该调"。
 
 **读路径有分区**：`private` 条目只对同一 `session` 可见，`project` 条目只对同一项目可见；看不见时返回"不可见"而**不返回正文**。本机 CLI 用 `--show-all` 可以看全部，MCP 工具没有这个开关。
 
@@ -140,11 +140,14 @@ Windows 上 `python` 常常不在宿主进程的 PATH 里，用解释器绝对�
 | P0 | schema + 不变量断言 + 两因子召回 + CLI | 已完成（v0.0.1） |
 | P1 | 衰减 / 休眠 / 归档 / 回收站 / 仲裁终态 / `explain` | 已完成（v0.0.2） |
 | P1.5a | MCP 四工具 + 注入日志/反馈 + 读路径可见性 + 指针块 | 已完成（v0.0.3） |
-| P1.5b | 接一个真实宿主，连续用 5 天，三项指标分开报告 | 待接入 |
+| P1.5b | 接一个真实宿主，连续用 5 天，三项指标分开报告 | 已接入 WorkBuddy；C-7 实机指标积累中 |
+| P1.5c | A 档自动召回（hook）+ 覆盖率统计 + 项目身份兜底 | 已完成并合入；C-7 待补数据 |
 | P2 | 星图 v1：快照 + 宇宙视图 + 时间回放 | 未开始 |
 | P3 | 星图 v2：神经视图 + 反向治理 | 未开始 |
 | P4 | 多宿主：daemon + shim + adapter | 未开始 |
 | P5 | 多 Agent 协作：租约、裁决队列、冲突可视化 | 未开始 |
+
+当前能稳定跑的是 semantic/episodic 记忆的写入、召回与生命周期，以及 WorkBuddy 的 A 档注入；L1 内核块、L3 episode 管道、多宿主 daemon 与星图仍在路线图上。
 
 ## 文档
 

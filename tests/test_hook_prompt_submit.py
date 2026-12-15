@@ -645,6 +645,7 @@ def test_closed_stdout_still_exits_zero(write: Write, db_path: Path) -> None:
         [sys.executable, "-c", script],
         input=_raw("构建命令是什么"),
         text=True,
+        encoding="utf-8",
         capture_output=True,
         env={**os.environ, "PYTHONPATH": str(ROOT)},
     )
